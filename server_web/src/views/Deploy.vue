@@ -349,6 +349,7 @@ const targetColumns: DataTableColumns<DeployTarget> = [
   { title: "状态", key: "status" },
   { title: "IP", key: "host" },
   { title: "端口", key: "port" },
+  { title: "备注", key: "comment" },
 ];
 
 // 发布目标数据
