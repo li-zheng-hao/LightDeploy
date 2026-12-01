@@ -3,6 +3,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
@@ -27,8 +28,15 @@ func (m *linuxManager) unitPath(serviceName string) string {
 
 // runSystemctl 执行 systemctl 命令并返回输出
 func runSystemctl(args ...string) (string, error) {
-	cmd := exec.Command("systemctl", args...)
+	return runSystemctlContext(context.Background(), args...)
+}
+
+func runSystemctlContext(ctx context.Context, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "systemctl", args...)
 	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return string(out), ctx.Err()
+	}
 	output := string(out)
 	if err != nil {
 		return output, fmt.Errorf("systemctl %s 执行失败: %v, 输出: %s",
@@ -99,6 +107,15 @@ func (m *linuxManager) Start(serviceName string) error {
 // Stop 停止服务
 func (m *linuxManager) Stop(serviceName string) error {
 	_, err := runSystemctl("stop", serviceName)
+	return err
+}
+
+func (m *linuxManager) StopAndWait(ctx context.Context, serviceName string) error {
+	if _, err := os.Stat(m.unitPath(serviceName)); err != nil {
+		return fmt.Errorf("服务不存在: %s", serviceName)
+	}
+	// systemctl stop 默认会等待停止任务完成，包括已在执行的停止任务。
+	_, err := runSystemctlContext(ctx, "stop", serviceName)
 	return err
 }
 

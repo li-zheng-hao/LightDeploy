@@ -1,5 +1,7 @@
 package service
 
+import "context"
+
 // Manager 跨平台服务管理器接口
 // Windows 使用系统服务控制管理器(SCM)，Linux 使用 systemd
 type Manager interface {
@@ -15,6 +17,9 @@ type Manager interface {
 
 	// Stop 停止服务
 	Stop(serviceName string) error
+
+	// StopAndWait 停止服务并等待其停止，用于覆盖发布文件之前。
+	StopAndWait(ctx context.Context, serviceName string) error
 
 	// Delete 删除服务
 	Delete(serviceName string) error

@@ -1,19 +1,23 @@
 package deploy
 
 import (
+	archivezip "archive/zip"
+	"context"
+	"errors"
 	"fmt"
 	"ld_agent/internal/service"
 	"ld_shared/error_response"
 	"ld_shared/sse"
 	"ld_shared/zip"
+	"log/slog"
 	"mime/multipart"
 	"strings"
 	"time"
 
-	"log/slog"
-
 	"github.com/gofiber/fiber/v2"
 )
+
+const deploymentStepTimeout = 60 * time.Second
 
 type DeployWindowsServiceRequest struct {
 	ServiceName  string                `form:"serviceName"`
@@ -55,48 +59,45 @@ func DeployWindowsService(c *fiber.Ctx) error {
 	if !strings.HasSuffix(request.ZipFile.Filename, ".zip") {
 		return error_response.NewErrorResponse(c, "请上传zip文件")
 	}
+	archive, err := request.ZipFile.Open()
+	if err != nil {
+		return error_response.NewErrorResponse(c, "打开压缩包失败: "+err.Error())
+	}
+	defer archive.Close()
+	if _, err := archivezip.NewReader(archive, request.ZipFile.Size); err != nil {
+		return error_response.NewErrorResponse(c, "压缩包无效: "+err.Error())
+	}
 
 	manager := service.NewManager()
 
 	if !request.OnlyCopyFile {
-		running, err := manager.IsRunning(request.ServiceName)
+		slog.Info("等待服务停止", "serviceName", request.ServiceName)
+		sse.SendMessage("等待服务停止: " + request.ServiceName)
+		ctx, cancel := context.WithTimeout(c.UserContext(), deploymentStepTimeout)
+		err := manager.StopAndWait(ctx, request.ServiceName)
+		cancel()
 		if err != nil {
-			slog.Error("获取服务状态失败", "error", err)
-			return error_response.NewErrorResponse(c, err.Error())
-		}
-		if running {
-			slog.Info("准备停止服务", "serviceName", request.ServiceName)
-			if err := manager.Stop(request.ServiceName); err != nil {
-				slog.Error("停止服务失败", "error", err)
-				sse.SendMessage("停止服务失败: " + err.Error())
-				return error_response.NewErrorResponse(c, err.Error())
+			slog.Error("停止服务失败", "error", err)
+			message := "停止服务失败: " + err.Error()
+			if errors.Is(err, context.DeadlineExceeded) {
+				message = fmt.Sprintf("停止服务超时（%s）: %s", deploymentStepTimeout, request.ServiceName)
 			}
-			slog.Info("服务已停止", "serviceName", request.ServiceName)
+			sse.SendMessage(message)
+			return error_response.NewErrorResponse(c, message)
 		}
+		slog.Info("服务已停止", "serviceName", request.ServiceName)
 	}
 
-	// 添加解压文件的逻辑，带有重试机制
 	slog.Info("开始解压文件", "targetPath", request.ServicePath)
-	maxRetries := 5
-	var unzipErr error
-	for i := 0; i < maxRetries; i++ {
-		slog.Info("尝试解压文件", "attempt", i+1)
-		unzipErr = zip.UncompressZipFileHeader(request.ZipFile, request.ServicePath)
-		if unzipErr == nil {
-			slog.Info("文件解压成功")
-			sse.SendMessage("文件解压成功")
-			break
-		}
-		slog.Error("解压失败，准备重试", "attempt", i+1, "error", unzipErr)
-		sse.SendMessage(fmt.Sprintf("解压失败，第%d次重试: %s", i+1, unzipErr.Error()))
-		time.Sleep(3 * time.Second)
+	if err := retryDeploymentStep("解压文件", deploymentStepTimeout, 3*time.Second, func() error {
+		return zip.UncompressZipReader(archive, request.ZipFile.Size, request.ServicePath)
+	}); err != nil {
+		slog.Error("解压文件最终失败", "error", err)
+		sse.SendMessage("解压文件最终失败: " + err.Error())
+		return error_response.NewErrorResponse(c, err.Error())
 	}
-
-	if unzipErr != nil {
-		slog.Error("解压文件最终失败", "error", unzipErr)
-		sse.SendMessage("解压文件最终失败")
-		return error_response.NewErrorResponse(c, unzipErr.Error())
-	}
+	slog.Info("文件解压成功")
+	sse.SendMessage("文件解压成功")
 
 	// Linux 下 zip 不保留可执行权限，需要重新赋予
 	if request.ExePath != "" {
@@ -106,28 +107,46 @@ func DeployWindowsService(c *fiber.Ctx) error {
 	}
 
 	if !request.OnlyCopyFile {
-		maxRetries := 3
-		retryInterval := 2 * time.Second
-		var startErr error
-		for i := 0; i < maxRetries; i++ {
-			slog.Info("准备启动服务", "serviceName", request.ServiceName, "attempt", i+1)
-			startErr = manager.Start(request.ServiceName)
-			if startErr == nil {
-				slog.Info("服务已启动", "serviceName", request.ServiceName)
-				break
-			}
-			slog.Error("启动服务失败，准备重试", "attempt", i+1, "error", startErr)
-			sse.SendMessage(fmt.Sprintf("启动服务失败，第%d次重试: %s", i+1, startErr.Error()))
-			time.Sleep(retryInterval)
+		slog.Info("准备启动服务", "serviceName", request.ServiceName)
+		if err := retryDeploymentStep("启动服务", deploymentStepTimeout, 2*time.Second, func() error {
+			return manager.Start(request.ServiceName)
+		}); err != nil {
+			slog.Error("启动服务最终失败", "error", err)
+			sse.SendMessage("启动服务最终失败: " + err.Error())
+			return error_response.NewErrorResponse(c, err.Error())
 		}
-
-		if startErr != nil {
-			slog.Error("启动服务最终失败", "error", startErr)
-			sse.SendMessage("启动服务最终失败: " + startErr.Error())
-			return error_response.NewErrorResponse(c, startErr.Error())
-		}
+		slog.Info("服务已启动", "serviceName", request.ServiceName)
 	}
 
 	slog.Info("部署完成")
 	return c.JSON(nil)
+}
+
+// retryDeploymentStep 用截止时间限制重试，在当前操作返回后再决定是否重试。
+func retryDeploymentStep(step string, timeout, interval time.Duration, run func() error) error {
+	deadline := time.Now().Add(timeout)
+	err := run()
+	if err == nil {
+		return nil
+	}
+
+	for attempt := 1; ; attempt++ {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		time.Sleep(min(interval, remaining))
+		if !time.Now().Before(deadline) {
+			break
+		}
+		slog.Warn(step+"失败，准备重试", "retry", attempt, "error", err)
+		sse.SendMessage(fmt.Sprintf("%s失败，第%d次重试: %v", step, attempt, err))
+		if !time.Now().Before(deadline) {
+			break
+		}
+		if err = run(); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s重试超时（%s）: %w", step, timeout, err)
 }

@@ -3,11 +3,14 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
@@ -79,6 +82,92 @@ func (m *windowsManager) Stop(serviceName string) error {
 
 	_, err = s.Control(svc.Stop)
 	return err
+}
+
+func (m *windowsManager) StopAndWait(ctx context.Context, serviceName string) error {
+	return waitForWindowsStop(ctx, func() error {
+		c, err := mgr.Connect()
+		if err != nil {
+			return err
+		}
+		defer c.Disconnect()
+
+		s, err := c.OpenService(serviceName)
+		if err != nil {
+			return err
+		}
+		defer s.Close()
+
+		return stopWindowsService(ctx, s, time.Second)
+	})
+}
+
+// SCM 调用不支持取消，超时后由执行调用的协程负责关闭句柄。
+func waitForWindowsStop(ctx context.Context, stop func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	result := make(chan error, 1)
+	go func() { result <- stop() }()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-result:
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+}
+
+type windowsServiceControl interface {
+	Query() (svc.Status, error)
+	Control(svc.Cmd) (svc.Status, error)
+}
+
+func stopWindowsService(ctx context.Context, service windowsServiceControl, interval time.Duration) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	stopRequested := false
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		status, err := service.Query()
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		switch status.State {
+		case svc.Stopped:
+			return nil
+		case svc.StopPending, svc.StartPending, svc.PausePending, svc.ContinuePending:
+			// 等待状态切换完成，再判断是否需要发送停止指令。
+		default:
+			if !stopRequested {
+				_, err := service.Control(svc.Stop)
+				switch {
+				case err == nil:
+					stopRequested = true
+				case errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE):
+					return ctx.Err()
+				case errors.Is(err, windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL):
+					// 状态可能在查询后发生变化，下次轮询时重新确认。
+				default:
+					return err
+				}
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 // Delete 删除 Windows 服务
