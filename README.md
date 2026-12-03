@@ -29,6 +29,11 @@
 2. 支持通过忽略文件正则过滤后打包为 zip
 3. 部署到目标机后按需停止 / 启动服务
 
+## MCP 接入 AI Agent
+
+LightDeploy Server 支持通过 MCP 查询服务、目标、状态和发布历史，也可按需开启发布任务。
+配置默认关闭，开启后使用 Bearer Token 鉴权。详见 [MCP 接入指南](doc/MCP接入指南.md)，包含 OpenCode、Codex 和其他客户端的配置示例。
+
 ## Linux 部署指南
 
 详细说明见 [doc/Linux部署说明.md](doc/Linux部署说明.md)，快速流程如下。

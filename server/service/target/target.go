@@ -1,11 +1,16 @@
 package target
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"ld_server/db"
 	"ld_server/model"
+	"net"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -27,65 +32,52 @@ func GetServiceStatus(serviceId int) ([]TargetStatus, error) {
 	if err := db.DB.Where("service_id = ?", serviceId).Find(&targets).Error; err != nil {
 		return nil, err
 	}
+	return QueryStatuses(context.Background(), service.ServiceName, targets), nil
+}
 
-	// 创建一个带超时的HTTP客户端
-	client := &http.Client{
-		Timeout: 5 * time.Second,
-	}
-
+// QueryStatuses looks up status on each configured target, preserving target order.
+func QueryStatuses(ctx context.Context, serviceName string, targets []model.DeployTarget) []TargetStatus {
+	client := &http.Client{Timeout: 5 * time.Second}
 	var wg sync.WaitGroup
-	var mu sync.Mutex
-	statuses := make([]TargetStatus, 0, len(targets))
-
-	for _, target := range targets {
+	statuses := make([]TargetStatus, len(targets))
+	for i, target := range targets {
 		wg.Add(1)
-		go func(t model.DeployTarget) {
+		go func() {
 			defer wg.Done()
-
-			// 构建请求URL
-			url := fmt.Sprintf("http://%s:%d/api/service/get-windows-service-status?serviceName=%s",
-				t.Host, t.Port, service.ServiceName)
-
-			// 发送HTTP GET请求
-			resp, err := client.Get(url)
-			if err != nil {
-				mu.Lock()
-				statuses = append(statuses, TargetStatus{
-					TargetId: t.Id,
-					Status:   "error",
-					Message:  "请求失败: " + err.Error(),
-				})
-				mu.Unlock()
-				return
-			}
-			defer resp.Body.Close()
-
-			// 解析响应
-			var result struct {
-				Status  string `json:"status"`
-				Message string `json:"message"`
-			}
-			if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-				mu.Lock()
-				statuses = append(statuses, TargetStatus{
-					TargetId: t.Id,
-					Status:   "error",
-					Message:  "解析响应失败: " + err.Error(),
-				})
-				mu.Unlock()
-				return
-			}
-
-			mu.Lock()
-			statuses = append(statuses, TargetStatus{
-				TargetId: t.Id,
-				Status:   result.Status,
-				Message:  result.Message,
-			})
-			mu.Unlock()
-		}(target)
+			statuses[i] = queryStatus(ctx, client, serviceName, target)
+		}()
 	}
-
 	wg.Wait()
-	return statuses, nil
+	return statuses
+}
+
+func queryStatus(ctx context.Context, client *http.Client, serviceName string, target model.DeployTarget) TargetStatus {
+	host := target.Host
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	endpoint := url.URL{
+		Scheme:   "http",
+		Host:     net.JoinHostPort(host, strconv.Itoa(target.Port)),
+		Path:     "/api/service/get-windows-service-status",
+		RawQuery: url.Values{"serviceName": {serviceName}}.Encode(),
+	}
+	result := TargetStatus{TargetId: target.Id}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return TargetStatus{TargetId: target.Id, Status: "error", Message: "请求失败: " + err.Error()}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return TargetStatus{TargetId: target.Id, Status: "error", Message: "请求失败: " + err.Error()}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return TargetStatus{TargetId: target.Id, Status: "error", Message: fmt.Sprintf("请求失败: HTTP %d", resp.StatusCode)}
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return TargetStatus{TargetId: target.Id, Status: "error", Message: "解析响应失败: " + err.Error()}
+	}
+	result.TargetId = target.Id
+	return result
 }

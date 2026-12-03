@@ -8,11 +8,15 @@ import (
 	"ld_server/controller/service"
 	"ld_server/controller/sse"
 	"ld_server/controller/target"
+	"ld_server/db"
+	"ld_server/mcpserver"
 
 	"github.com/gofiber/fiber/v2"
 )
 
 func RegisterRoutes(app *fiber.App) {
+	mcpserver.Register(app, db.DB)
+
 	app.Get("/api/ping", func(c *fiber.Ctx) error {
 		return c.JSON(fiber.Map{
 			"message": "pong",

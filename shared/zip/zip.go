@@ -3,6 +3,7 @@ package zip
 import (
 	"archive/zip"
 	"compress/flate"
+	"errors"
 	"io"
 	"log/slog"
 	"mime/multipart"
@@ -12,15 +13,15 @@ import (
 )
 
 // CompressFolderWithLevel 使用指定压缩级别压缩文件夹
-func CompressFolderWithLevel(sourceDir string, targetFile string, level int) error {
+func CompressFolderWithLevel(sourceDir string, targetFile string, level int) (err error) {
 	zipFile, err := os.Create(targetFile)
 	if err != nil {
 		return err
 	}
-	defer zipFile.Close()
+	defer func() { err = errors.Join(err, zipFile.Close()) }()
 
 	zipWriter := zip.NewWriter(zipFile)
-	defer zipWriter.Close()
+	defer func() { err = errors.Join(err, zipWriter.Close()) }()
 
 	// 设置压缩级别
 	zipWriter.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {

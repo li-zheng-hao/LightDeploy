@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"context"
 	"fmt"
 	"ld_server/model"
 	"ld_shared/dto"
@@ -39,11 +40,15 @@ func NewFastDeploySource(sourceDir, ignoreFileRegex string, senders ...func(stri
 }
 
 func (s *FastDeploySource) CompareWithTarget(target model.DeployTarget) (*dto.CompareFilesResponse, error) {
+	return s.compareWithTarget(context.Background(), target)
+}
+
+func (s *FastDeploySource) compareWithTarget(ctx context.Context, target model.DeployTarget) (*dto.CompareFilesResponse, error) {
 	if len(s.fileInfos) == 0 {
 		return &dto.CompareFilesResponse{}, nil
 	}
 	// 第一轮只发送元数据，不计算或传输内容哈希。
-	result, err := CompareFilesWithTarget(target, s.fileInfos)
+	result, err := compareFilesWithTarget(ctx, target, s.fileInfos)
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +81,7 @@ func (s *FastDeploySource) CompareWithTarget(target model.DeployTarget) (*dto.Co
 		info.ContentHash = hash
 		fileInfos = append(fileInfos, info)
 	}
-	hashResult, err := CompareFilesWithTarget(target, fileInfos)
+	hashResult, err := compareFilesWithTarget(ctx, target, fileInfos)
 	if err != nil {
 		return nil, err
 	}

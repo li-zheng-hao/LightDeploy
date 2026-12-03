@@ -3,6 +3,7 @@ package deploy
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,7 +25,9 @@ import (
 )
 
 const (
-	operationTimeout = 30 * time.Second
+	operationTimeout    = 30 * time.Second
+	agentCompareTimeout = 2 * time.Minute
+	agentUploadTimeout  = 15 * time.Minute
 )
 
 // StartServiceOnTarget 在目标机器上启动服务
@@ -134,11 +137,15 @@ func PrepareDeployPackage(service *model.DeployService, senders ...func(string))
 	// 先过滤文件再压缩
 	filteredDir, err := prepareFilteredDirectory(service.ProjectPath, service.IgnoreFileRegex, tempDir)
 	if err != nil {
+		os.RemoveAll(tempDir)
 		return "", "", fmt.Errorf("准备过滤目录失败: %v", err)
 	}
 	defer os.RemoveAll(filteredDir)
 
-	zip.CompressFolderWithLevel(filteredDir, zipFilePath, 3)
+	if err := zip.CompressFolderWithLevel(filteredDir, zipFilePath, 3); err != nil {
+		os.RemoveAll(tempDir)
+		return "", "", fmt.Errorf("压缩部署包失败: %w", err)
+	}
 	sendMessage("压缩完成")
 
 	if fileInfo, err := os.Stat(zipFilePath); err == nil {
@@ -173,7 +180,7 @@ func prepareFilteredDirectory(projectPath string, ignoreFileRegex string, tempDi
 
 	err = filepath.Walk(projectPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
-			return nil
+			return err
 		}
 		// 跳过自身生成的过滤目录，避免递归复制
 		if info.IsDir() {
@@ -186,7 +193,7 @@ func prepareFilteredDirectory(projectPath string, ignoreFileRegex string, tempDi
 		if !info.IsDir() {
 			relPath, err := filepath.Rel(projectPath, path)
 			if err != nil {
-				return nil
+				return err
 			}
 			if re != nil && re.MatchString(relPath) {
 				return nil
@@ -203,7 +210,7 @@ func prepareFilteredDirectory(projectPath string, ignoreFileRegex string, tempDi
 		return nil
 	})
 
-	return filteredDir, nil
+	return filteredDir, err
 }
 
 // agentSSEConnection 用于管理agent SSE连接
@@ -274,18 +281,16 @@ func closeAgentSSE(conn *agentSSEConnection) {
 	}
 }
 
-// DeployToTarget 部署到目标机器
-func DeployToTarget(target model.DeployTarget, service *model.DeployService, zipFilePath string, senders ...func(string)) error {
-	sendMessage := deployLogger(senders)
+func deployToTarget(ctx context.Context, target model.DeployTarget, service *model.DeployService, zipFilePath string, agentLogs bool, sendMessage func(string)) error {
 	sendMessage("开始部署到:" + target.Host)
 
-	// 连接agent的SSE
-	conn, err := connectToAgentSSE(target.Host, target.Port, sendMessage)
-	if err != nil {
-		sendMessage(fmt.Sprintf("警告：无法连接到agent的SSE接口: %v", err))
+	if agentLogs {
+		conn, err := connectToAgentSSE(target.Host, target.Port, sendMessage)
+		if err != nil {
+			sendMessage(fmt.Sprintf("警告：无法连接到agent的SSE接口: %v", err))
+		}
+		defer closeAgentSSE(conn)
 	}
-	// 确保在函数返回时关闭SSE连接
-	defer closeAgentSSE(conn)
 
 	file, err := os.Open(zipFilePath)
 	if err != nil {
@@ -293,7 +298,7 @@ func DeployToTarget(target model.DeployTarget, service *model.DeployService, zip
 	}
 	defer file.Close()
 
-	req, err := http.NewRequest("POST", fmt.Sprintf("http://%s:%d/api/deploy/deploy-windows-service", target.Host, target.Port), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://%s:%d/api/deploy/deploy-windows-service", target.Host, target.Port), nil)
 	if err != nil {
 		return fmt.Errorf("创建HTTP请求失败: %v", err)
 	}
@@ -319,15 +324,15 @@ func DeployToTarget(target model.DeployTarget, service *model.DeployService, zip
 	req.Body = io.NopCloser(body)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
-	client := &http.Client{}
+	client := &http.Client{Timeout: agentUploadTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("发送部署请求失败: %v", err)
+		return fmt.Errorf("部署请求中断，目标结果未知，请核对目标状态后再决定是否重试: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("部署失败，状态码：%d，错误：%s", resp.StatusCode, string(bodyBytes))
 	}
 
@@ -335,15 +340,15 @@ func DeployToTarget(target model.DeployTarget, service *model.DeployService, zip
 	return nil
 }
 
-// SaveDeployHistory 保存部署历史
-func SaveDeployHistory(serviceId int, comment string) error {
+// saveDeployHistory 保存部署历史
+func saveDeployHistory(ctx context.Context, serviceId int, comment string) error {
 	history := &model.DeployHistory{
 		ServiceId:  serviceId,
 		DeployTime: time.Now(),
 		Comment:    comment,
 	}
 
-	if err := db.DB.Create(history).Error; err != nil {
+	if err := db.DB.WithContext(ctx).Create(history).Error; err != nil {
 		return fmt.Errorf("保存部署历史失败: %v", err)
 	}
 	return nil
@@ -394,7 +399,7 @@ func CollectSourceFileInfos(sourceDir string, ignoreFileRegex string) ([]dto.Com
 }
 
 // CompareFilesWithTarget 与目标机器比较文件差异
-func CompareFilesWithTarget(target model.DeployTarget, fileInfos []dto.CompareFileInfo) (*dto.CompareFilesResponse, error) {
+func compareFilesWithTarget(ctx context.Context, target model.DeployTarget, fileInfos []dto.CompareFileInfo) (*dto.CompareFilesResponse, error) {
 	compareRequest := dto.CompareFilesRequest{
 		ServicePath:    target.ServicePath,
 		FileInfos:      fileInfos,
@@ -406,11 +411,15 @@ func CompareFilesWithTarget(target model.DeployTarget, fileInfos []dto.CompareFi
 		return nil, err
 	}
 
-	client := &http.Client{}
-	resp, err := client.Post(
+	client := &http.Client{Timeout: agentCompareTimeout}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		fmt.Sprintf("http://%s:%d/api/deploy/compare-files", target.Host, target.Port),
-		"application/json",
 		bytes.NewReader(jsonData))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -464,8 +473,12 @@ func PrepareUpdateFiles(sourceDir string, compareResult *dto.CompareFilesRespons
 
 // DeployToTarget 快速部署到目标机器，复用本次发布的源文件清单和哈希缓存。
 func (source *FastDeploySource) DeployToTarget(target *model.DeployTarget, deployService *model.DeployService) error {
+	return source.deployToTarget(context.Background(), target, deployService, true)
+}
+
+func (source *FastDeploySource) deployToTarget(ctx context.Context, target *model.DeployTarget, deployService *model.DeployService, agentLogs bool) error {
 	// 比较文件
-	compareResult, err := source.CompareWithTarget(*target)
+	compareResult, err := source.compareWithTarget(ctx, *target)
 	if err != nil {
 		return fmt.Errorf("比较文件失败: %v", err)
 	}
@@ -498,7 +511,7 @@ func (source *FastDeploySource) DeployToTarget(target *model.DeployTarget, deplo
 	source.sendMessage(fmt.Sprintf("目标机器 %s 需要更新 %d 个文件: %s", target.Host, len(compareResult.FileInfos), strings.Join(fileNames, ", ")))
 
 	// 部署到目标机器
-	if err := DeployToTarget(*target, deployService, zipFilePath, source.sendMessage); err != nil {
+	if err := deployToTarget(ctx, *target, deployService, zipFilePath, agentLogs, source.sendMessage); err != nil {
 		return fmt.Errorf("部署到目标机器 %s 失败: %v", target.Host, err)
 	}
 

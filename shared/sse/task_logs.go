@@ -16,6 +16,7 @@ type LogSnapshot struct {
 	Events    []LogEvent `json:"events"`
 	Truncated bool       `json:"truncated"`
 	Finished  bool       `json:"finished"`
+	Result    string     `json:"result,omitempty"`
 }
 
 type taskLog struct {
@@ -23,6 +24,7 @@ type taskLog struct {
 	lastID      uint64
 	started     bool
 	finished    bool
+	result      string
 	updated     time.Time
 	subscribers map[chan LogEvent]struct{}
 }
@@ -103,10 +105,15 @@ func (l *TaskLogs) Start(id string) error {
 }
 
 func (l *TaskLogs) Finish(id string) {
+	l.FinishWithResult(id, "")
+}
+
+func (l *TaskLogs) FinishWithResult(id string, result string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if task := l.tasks[id]; task != nil {
 		task.finished = true
+		task.result = result
 		task.updated = time.Now()
 		for subscriber := range task.subscribers {
 			delete(task.subscribers, subscriber)
@@ -142,7 +149,7 @@ func (l *TaskLogs) Send(id, message string) {
 }
 
 func snapshot(task *taskLog, after uint64) LogSnapshot {
-	result := LogSnapshot{Events: make([]LogEvent, 0), Finished: task.finished}
+	result := LogSnapshot{Events: make([]LogEvent, 0), Finished: task.finished, Result: task.result}
 	if len(task.events) > 0 {
 		result.Truncated = after < task.events[0].ID-1
 	}
