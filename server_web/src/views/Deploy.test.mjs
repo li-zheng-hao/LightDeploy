@@ -90,6 +90,26 @@ test('publish does not submit while log connection is unavailable', async () => 
   assert.ok(page.deployLogs.value.some(message => message.includes('部署尚未提交')));
 });
 
+test('each publish dialog defaults to fast mode and allows a full release', async () => {
+  const { page, requests, ready } = setup({ available: true });
+  await page.handleDeploy();
+  assert.equal(page.showDeployModal.value, true);
+  assert.equal(page.useFastMode.value, true);
+
+  page.useFastMode.value = false;
+  page.showDeployModal.value = false;
+  await page.handleDeploy();
+  assert.equal(page.useFastMode.value, true);
+
+  page.useFastMode.value = false;
+  const deployment = page.confirmDeploy();
+  await new Promise(setImmediate);
+  ready();
+  await deployment;
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].args[3], false);
+});
+
 test('completed snapshot is replayed before restoring the global log connection', async () => {
   const context = setup({ available: true });
   const deployment = context.page.confirmDeploy();

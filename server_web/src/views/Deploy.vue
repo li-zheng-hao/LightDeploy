@@ -148,7 +148,6 @@
         () => {
           showDeployModal = false;
           deployComment = '';
-          useFastMode = false;
           sendWecomNotify = false;
         }
       "
@@ -406,7 +405,7 @@ const handleServiceChange = async (value: number | null) => {
 // 添加对话框相关的状态
 const showDeployModal = ref(false);
 const deployComment = ref("");
-const useFastMode = ref(false);
+const useFastMode = ref(true);
 const sendWecomNotify = ref(false);
 const isDeploying = ref(false);
 const logConnectionState = ref<SSEState>('connecting');
@@ -420,6 +419,7 @@ const logConnectionText = computed(() => ({
 // 修改部署操作处理函数
 const handleDeploy = async () => {
   if (isDeploying.value || !selectedServiceId.value || checkedRowKeys.value.length === 0) return;
+  useFastMode.value = true;
   showDeployModal.value = true;
 };
 
@@ -460,7 +460,6 @@ const confirmDeploy = async () => {
       taskId
     );
     deployComment.value = "";
-    useFastMode.value = false;
     sendWecomNotify.value = false;
     // 重新加载数据
     if (!isUnmounted && selectedServiceId.value === serviceId) await handleServiceChange(serviceId);
