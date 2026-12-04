@@ -16,11 +16,11 @@ import (
 )
 
 type deployInput struct {
-	ServiceID   int    `json:"serviceId" jsonschema:"LightDeploy service ID"`
-	TargetIDs   []int  `json:"targetIds" jsonschema:"Explicit list of target IDs that belong to the service"`
-	Confirm     bool   `json:"confirm" jsonschema:"Set to true only after the user has explicitly confirmed this release and its targets"`
-	Comment     string `json:"comment,omitempty" jsonschema:"Release note, up to 1000 characters"`
-	UseFastMode bool   `json:"useFastMode,omitempty" jsonschema:"Deploy only changed files; defaults to false"`
+	ServiceID       int    `json:"serviceId" jsonschema:"LightDeploy service ID"`
+	TargetIDs       []int  `json:"targetIds" jsonschema:"Explicit list of target IDs that belong to the service"`
+	Confirm         bool   `json:"confirm" jsonschema:"Set to true only after the user has explicitly confirmed this release and its targets"`
+	Comment         string `json:"comment,omitempty" jsonschema:"Release note, up to 1000 characters"`
+	SendWecomNotify *bool  `json:"sendWecomNotify,omitempty" jsonschema:"Send a WeCom notification when a webhook is configured; defaults to true"`
 }
 
 type taskInput struct {
@@ -46,7 +46,7 @@ func registerDeployTools(server *mcp.Server) {
 	// Keep authenticated task logs separate from the Web interface's SSE broadcast.
 	logs := sse.NewTaskLogs(100, 256, time.Hour)
 	workers := make(chan struct{}, 2)
-	addTool(server, "deploy_service", "Publish the configured build output to the selected targets. Ask the user to confirm the exact service and targets first. Returns a task ID; use get_deploy_task for the outcome.", false,
+	addTool(server, "deploy_service", "Publish changed files from the configured build output to the selected targets. Ask the user to confirm the exact service and targets first. Returns a task ID; use get_deploy_task for the outcome.", false,
 		func(_ context.Context, in deployInput) (taskAccepted, error) {
 			return startDeploy(logs, workers, in)
 		})
@@ -136,7 +136,9 @@ func startDeploy(logs *sse.TaskLogs, workers chan struct{}, in deployInput) (tas
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
 		err := deploy.RunRelease(ctx, service, *targets, deploy.ReleaseOptions{
-			Comment: strings.TrimSpace(in.Comment), UseFastMode: in.UseFastMode,
+			Comment:         strings.TrimSpace(in.Comment),
+			UseFastMode:     true,
+			SendWecomNotify: in.SendWecomNotify == nil || *in.SendWecomNotify,
 		}, send)
 		switch {
 		case err == nil:

@@ -106,7 +106,7 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:31003/mcp' -Headers $heade
 | `list_targets` | `serviceId`；可选 `limit`、`offset` | 查询服务的部署目标，获取目标 ID。 |
 | `get_service_status` | `serviceId`；可选 `limit`、`offset` | 向对应的目标 Agent 查询服务状态。 |
 | `list_deploy_history` | `serviceId`；可选 `limit`、`offset` | 按时间倒序查询成功发布记录。 |
-| `deploy_service` | `serviceId`、`targetIds`、`confirm`；可选 `comment`、`useFastMode` | 发布 Server 上为此服务配置的目录，立即返回任务 ID。默认全量发布。 |
+| `deploy_service` | `serviceId`、`targetIds`、`confirm`；可选 `comment`、`sendWecomNotify` | 固定使用快速发布模式，仅更新变化的文件，立即返回任务 ID。 |
 | `get_deploy_task` | `taskId`；可选 `after` | 查询该 MCP 发布任务的状态及日志。 |
 
 列表默认 20 条、最多 100 条。收到 `nextOffset` 时，将它作为下一页的 `offset`。查询字段中不包含配置的密钥和部署路径。
@@ -114,7 +114,9 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:31003/mcp' -Headers $heade
 发布前先用 `list_services` 和 `list_targets` 核对环境、服务与目标。人工确认后才能传 `confirm: true`，例如：
 
 ```json
-{"serviceId": 12, "targetIds": [34, 35], "confirm": true, "comment": "发布 v1.2.3", "useFastMode": true}
+{"serviceId": 12, "targetIds": [34, 35], "confirm": true, "comment": "发布 v1.2.3"}
 ```
+
+MCP 不接受 `useFastMode` 参数。`sendWecomNotify` 默认为 `true`；若该服务配置了企业微信机器人 Webhook，就会发送发布结果。传 `"sendWecomNotify": false` 可跳过本次通知。
 
 拿到 `taskId` 后调用 `get_deploy_task`，将返回的 `nextAfter` 作为下次的 `after`。每次最多返回 20 条日志，`hasMore` 为 `true` 时继续翻页。`running` 表示仍在执行；`succeeded` 表示发布和历史保存均已完成；`history_failed` 表示目标已更新，但历史保存失败；`failed` 时部分目标可能已经更新，先核对目标状态再决定是否重试。日志最多保留最近 256 条，`truncated` 表示较早的日志已经滚动删除。已结束任务保留最多一小时（达到任务容量时可能提前淘汰），Server 重启后无法通过任务 ID 查询。客户端断开不会取消已提交的发布。

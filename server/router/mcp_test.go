@@ -10,6 +10,7 @@ import (
 	"ld_server/db"
 	"ld_server/model"
 	"ld_server/router"
+	"ld_shared/dto"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -137,13 +138,34 @@ func TestMCPDeploymentReportsOutcome(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(project, "app.txt"), []byte("build output"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	service := model.DeployService{ServiceName: "billing", ProjectPath: project, OnlyCopyFile: true}
+	if err := os.WriteFile(filepath.Join(project, "unchanged.txt"), []byte("already deployed"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// A control character makes URL parsing fail locally, without sending a real notification.
+	service := model.DeployService{ServiceName: "billing", ProjectPath: project, OnlyCopyFile: true, WecomWebhookKey: "private-webhook\tinvalid"}
 	insertMCPFixture(t, database, &service)
 	var uploads atomic.Int32
 	var rejectUpload atomic.Bool
 	allowUpload := make(chan struct{})
 	var release = func() { close(allowUpload) }
 	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/deploy/compare-files" {
+			var request dto.CompareFilesRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			for _, f := range request.FileInfos {
+				if f.FileRelativePath == "app.txt" {
+					json.NewEncoder(w).Encode(dto.CompareFilesResponse{FileInfos: []dto.CompareFileInfo{f}, SupportsContentHash: true})
+					return
+				}
+			}
+			t.Error("app.txt missing from the fast-mode comparison")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		if r.URL.Path != "/api/deploy/deploy-windows-service" {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -195,9 +217,15 @@ func TestMCPDeploymentReportsOutcome(t *testing.T) {
 	assertHTTPStatus(t, app, httptest.NewRequest(http.MethodGet, "/api/deploy/tasks/"+firstTask+"/logs", nil), http.StatusGone)
 	release()
 	release = func() {}
-	waitMCPDeployment(t, app, firstTask, "succeeded")
+	const notificationFailed = "企业微信通知发送失败"
+	if logs := waitMCPDeployment(t, app, firstTask, "succeeded"); !strings.Contains(string(logs), notificationFailed) || strings.Contains(string(logs), "private-webhook") {
+		t.Error("omitting sendWecomNotify should attempt a notification and keep the webhook key out of task logs")
+	}
 	rejectUpload.Store(true)
-	waitMCPDeployment(t, app, mcpDeployTaskID(t, app, args), "failed")
+	const silentArgs = `{"serviceId":1,"targetIds":[1],"confirm":true,"sendWecomNotify":false}`
+	if logs := waitMCPDeployment(t, app, mcpDeployTaskID(t, app, silentArgs), "failed"); strings.Contains(string(logs), notificationFailed) {
+		t.Errorf("sendWecomNotify: false should skip notification handling: %s", logs)
+	}
 	if uploads.Load() != 2 {
 		t.Fatalf("got %d uploads, want one per accepted deployment", uploads.Load())
 	}
@@ -219,10 +247,54 @@ func TestMCPDeploymentReportsOutcome(t *testing.T) {
 	if err := database.Migrator().DropTable(&model.DeployHistory{}); err != nil {
 		t.Fatal(err)
 	}
-	waitMCPDeployment(t, app, mcpDeployTaskID(t, app, args), "history_failed")
+	const notifyArgs = `{"serviceId":1,"targetIds":[1],"confirm":true,"sendWecomNotify":true}`
+	if logs := waitMCPDeployment(t, app, mcpDeployTaskID(t, app, notifyArgs), "history_failed"); !strings.Contains(string(logs), notificationFailed) {
+		t.Error("sendWecomNotify: true should invoke notification handling")
+	}
 	if uploads.Load() != 3 {
 		t.Fatal("a history write failure must be reported after completing the upload")
 	}
+}
+
+func TestMCPDeploymentToolArguments(t *testing.T) {
+	t.Setenv("LIGHTDEPLOY_MCP_TOKEN", testToken)
+	t.Setenv("LIGHTDEPLOY_MCP_ENABLE_DEPLOY", "true")
+	app := newMCPTestApp()
+	result := mcpRPC(t, app, "tools/list", `{}`)
+	var list struct {
+		Tools []struct {
+			Name        string
+			InputSchema struct{ Properties map[string]json.RawMessage }
+		}
+	}
+	if err := json.Unmarshal(result, &list); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range list.Tools {
+		if tool.Name != "deploy_service" {
+			continue
+		}
+		if _, ok := tool.InputSchema.Properties["useFastMode"]; ok {
+			t.Error("deploy_service must not let callers select the deploy mode")
+		}
+		if _, ok := tool.InputSchema.Properties["sendWecomNotify"]; !ok {
+			t.Error("deploy_service must expose the notification option")
+		}
+		request := mcpRequest("POST", `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"deploy_service","arguments":{"serviceId":1,"targetIds":[1],"confirm":false,"useFastMode":false}}}`)
+		response, err := app.Test(request, 2000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		var reply struct {
+			Error struct{ Code int }
+		}
+		if err := json.NewDecoder(response.Body).Decode(&reply); err != nil || reply.Error.Code != -32602 {
+			t.Fatalf("obsolete useFastMode argument should be rejected: %+v, %v", reply, err)
+		}
+		return
+	}
+	t.Fatal("deploy_service was not listed")
 }
 
 func newMCPTestApp() *fiber.App {
@@ -300,7 +372,7 @@ func mcpDeployTaskID(t *testing.T, app *fiber.App, args string) string {
 	return task.TaskID
 }
 
-func waitMCPDeployment(t *testing.T, app *fiber.App, taskID, want string) {
+func waitMCPDeployment(t *testing.T, app *fiber.App, taskID, want string) json.RawMessage {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -316,11 +388,12 @@ func waitMCPDeployment(t *testing.T, app *fiber.App, taskID, want string) {
 			if task.Status != want || len(task.Events) == 0 {
 				t.Fatalf("wanted status %s and logs, got %s", want, result)
 			}
-			return
+			return result
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("deployment did not finish")
+	return nil
 }
 
 func mcpTestDB(t *testing.T) *gorm.DB {

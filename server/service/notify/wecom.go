@@ -73,21 +73,22 @@ func SendDeployNotification(info DeployNotifyInfo, senders ...func(string)) erro
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Post(url, "application/json", bytes.NewReader(body))
 	if err != nil {
-		sendMessage(fmt.Sprintf("企业微信通知发送失败: %v", err))
-		return err
+		// HTTP errors can include the full URL, which contains the webhook key.
+		notifyErr := fmt.Errorf("企业微信通知发送失败，请检查机器人配置和网络连接")
+		sendMessage(notifyErr.Error())
+		return notifyErr
 	}
 	defer resp.Body.Close()
 
 	var resultResp struct {
-		ErrCode int    `json:"errcode"`
-		ErrMsg  string `json:"errmsg"`
+		ErrCode int `json:"errcode"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&resultResp); err != nil {
 		sendMessage(fmt.Sprintf("企业微信通知响应解析失败: %v", err))
 		return err
 	}
 	if resultResp.ErrCode != 0 {
-		err := fmt.Errorf("企业微信返回错误: errcode=%d errmsg=%s", resultResp.ErrCode, resultResp.ErrMsg)
+		err := fmt.Errorf("企业微信返回错误: errcode=%d", resultResp.ErrCode)
 		sendMessage(err.Error())
 		return err
 	}
