@@ -241,6 +241,13 @@
                 placeholder="请输入服务程序执行参数"
               />
             </n-form-item>
+            <n-form-item label="健康检查 URL" path="healthCheckUrl">
+              <n-input
+                v-model:value="targetFormData.healthCheckUrl"
+                placeholder="选填，例如 https://myapp.example.com/health"
+                clearable
+              />
+            </n-form-item>
             <n-form-item label="备注" path="comment">
               <n-input
                 v-model:value="targetFormData.comment"
@@ -718,6 +725,7 @@ const handleSubmitTarget = async () => {
     const submitData = {
       ...targetFormData.value,
       serviceId: selectedService.value.id,
+      healthCheckUrl: targetFormData.value.healthCheckUrl?.trim() ?? "",
     };
 
     if ("id" in targetFormData.value) {

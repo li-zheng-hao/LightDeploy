@@ -14,6 +14,7 @@ export interface DeployTarget {
     exeParams?: string;
     // 目标操作系统类型 windows / linux
     osType?: string;
+    healthCheckUrl?: string;
     // 目标状态
     status?: string; //状态
     message?: string; //消息
@@ -63,4 +64,3 @@ export const getAllServices = (host?: string) => {
     const params = host ? { host } : {};
     return apiClient.get<GetAllServiceResponse[]>('/api/target/service', { params });
 }
- 

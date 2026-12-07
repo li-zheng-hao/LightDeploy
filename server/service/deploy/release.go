@@ -76,6 +76,9 @@ func deployRelease(ctx context.Context, service *model.DeployService, targets []
 			if err := source.deployToTarget(ctx, &target, service, options.IncludeAgentLogs); err != nil {
 				return err
 			}
+			if err := checkTargetHealth(ctx, target, send); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -90,6 +93,9 @@ func deployRelease(ctx context.Context, service *model.DeployService, targets []
 			return err
 		}
 		if err := deployToTarget(ctx, target, service, zipFilePath, options.IncludeAgentLogs, send); err != nil {
+			return err
+		}
+		if err := checkTargetHealth(ctx, target, send); err != nil {
 			return err
 		}
 	}
