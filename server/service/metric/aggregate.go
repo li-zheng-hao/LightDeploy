@@ -145,6 +145,9 @@ func GetOverview() (*Overview, error) {
 	// 构建「服务 × 目标」任务列表
 	jobs := make([]statusJob, 0)
 	for i, s := range services {
+		if s.OnlyCopyFile {
+			continue
+		}
 		for _, t := range targets {
 			if t.ServiceId != s.Id {
 				continue

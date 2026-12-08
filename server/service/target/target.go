@@ -32,19 +32,26 @@ func GetServiceStatus(serviceId int) ([]TargetStatus, error) {
 	if err := db.DB.Where("service_id = ?", serviceId).Find(&targets).Error; err != nil {
 		return nil, err
 	}
-	return QueryStatuses(context.Background(), service.ServiceName, targets), nil
+	return QueryStatuses(context.Background(), service, targets), nil
 }
 
-// QueryStatuses looks up status on each configured target, preserving target order.
-func QueryStatuses(ctx context.Context, serviceName string, targets []model.DeployTarget) []TargetStatus {
+// QueryStatuses returns statuses in target order, skipping runtime queries for copy-only services.
+func QueryStatuses(ctx context.Context, service model.DeployService, targets []model.DeployTarget) []TargetStatus {
+	statuses := make([]TargetStatus, len(targets))
+	if service.OnlyCopyFile {
+		for i, target := range targets {
+			statuses[i] = TargetStatus{TargetId: target.Id, Status: "仅复制文件"}
+		}
+		return statuses
+	}
+
 	client := &http.Client{Timeout: 5 * time.Second}
 	var wg sync.WaitGroup
-	statuses := make([]TargetStatus, len(targets))
 	for i, target := range targets {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			statuses[i] = queryStatus(ctx, client, serviceName, target)
+			statuses[i] = queryStatus(ctx, client, service.ServiceName, target)
 		}()
 	}
 	wg.Wait()

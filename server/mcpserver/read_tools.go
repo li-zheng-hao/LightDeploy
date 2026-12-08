@@ -78,13 +78,13 @@ func registerReadTools(server *mcp.Server, database *gorm.DB) {
 			}
 			return readPage[targetView](targetQuery(database.WithContext(ctx), in.ServiceID), in.pageInput)
 		})
-	addTool(server, "get_service_status", "Query the current service status reported by the configured target agents.", true,
+	addTool(server, "get_service_status", "Get the status of each configured target. Copy-only services skip agent status queries.", true,
 		func(ctx context.Context, in servicePageInput) (page[statusView], error) {
 			if in.ServiceID <= 0 {
 				return page[statusView]{}, fmt.Errorf("serviceId 必须为正整数")
 			}
 			var service model.DeployService
-			if err := database.WithContext(ctx).Select("id", "service_name").First(&service, in.ServiceID).Error; err != nil {
+			if err := database.WithContext(ctx).Select("id", "service_name", "only_copy_file").First(&service, in.ServiceID).Error; err != nil {
 				if err == gorm.ErrRecordNotFound {
 					return page[statusView]{}, fmt.Errorf("服务 %d 不存在", in.ServiceID)
 				}
@@ -94,7 +94,7 @@ func registerReadTools(server *mcp.Server, database *gorm.DB) {
 			if err != nil {
 				return page[statusView]{}, err
 			}
-			statuses := target.QueryStatuses(ctx, service.ServiceName, targets.Items)
+			statuses := target.QueryStatuses(ctx, service, targets.Items)
 			result := page[statusView]{Items: make([]statusView, 0, len(statuses)), NextOffset: targets.NextOffset}
 			for _, status := range statuses {
 				result.Items = append(result.Items, statusView{TargetID: status.TargetId, Status: status.Status})
