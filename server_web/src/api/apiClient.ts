@@ -1,4 +1,5 @@
 import axios, { type AxiosInstance, type AxiosResponse, type AxiosError } from 'axios';
+import { toast } from '@/components/ui/sonner';
 class ApiClient {
   private instance: AxiosInstance;
 
@@ -39,68 +40,32 @@ class ApiClient {
           switch (error.response.status) {
             case 400:
               const errorMessage = (error.response.data as { message?: string }).message || '请求失败(400)';
-              window.$notify.error({
-                title: '错误',
-                content: errorMessage,
-                duration: 5000,
-              });
+              toast.error(errorMessage);
               break;
             case 401:
-              window.$notify.error({
-                title: "错误",
-                content: "未授权，请重新登录(401)",
-                duration: 5000,
-              });
+              toast.error("未授权，请重新登录(401)");
               // 可以在这里处理登出逻辑
               //   localStorage.removeItem('token');
               break;
             case 403:
-              window.$notify.error({
-                title: "错误",
-                content: "权限不足(403)",
-                duration: 5000,
-              });
+              toast.error("权限不足(403)");
               break;
             case 404:
-              window.$notify.error({
-                title: "错误",
-                content: "请求的资源不存在(404)",
-                duration: 5000,
-              });
+              toast.error("请求的资源不存在(404)");
               break;
             case 500:
-              window.$notify.error({
-                title: "错误",
-                content: "服务器错误(500)",
-                duration: 5000,
-              });
+              toast.error("服务器错误(500)");
               break;
             case 502:
-              window.$notify.error({
-                title: "错误",
-                content: "服务器错误(502)",
-                duration: 5000,
-              });
+              toast.error("服务器错误(502)");
               break;
             default:
-              window.$notify.error({
-                title: "错误",
-                content: `请求失败: ${error.response.status}`,
-                duration: 5000,
-              });
+              toast.error(`请求失败: ${error.response.status}`);
           }
         } else if (error.request) {
-          window.$notify.error({
-            title: '错误',
-            content: '网络错误，请检查网络连接(error.request)',
-            duration: 5000,
-          });
+            toast.error('网络错误，请检查网络连接(error.request)');
         } else {
-          window.$notify.error({
-            title: "错误",
-            content: "请求配置错误(error.request)",
-            duration: 5000,
-          });
+            toast.error("请求配置错误(error.request)");
         }
         return Promise.reject(error);
       }

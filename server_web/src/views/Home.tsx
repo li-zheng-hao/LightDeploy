@@ -1,0 +1,27 @@
+import { useEffect, useMemo, useState } from "react"
+import dayjs from "dayjs"
+import { RefreshCw } from "lucide-react"
+import { getOverview, type Overview, type ServiceStatus } from "@/api/metric"
+import { getDeployHistoryPageList, type HistoryResponse } from "@/api/deploy"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Button } from "@/components/ui/button"
+import { Badge } from "@/components/ui/badge"
+import { Progress } from "@/components/ui/progress"
+import { Switch } from "@/components/ui/switch"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+
+export default function Home() {
+  const [overview, setOverview] = useState<Overview | null>(null); const [recent, setRecent] = useState<HistoryResponse[]>([]); const [loading, setLoading] = useState(false); const [autoRefresh, setAutoRefresh] = useState(true)
+  const refresh = async () => { setLoading(true); try { const [metric, history] = await Promise.all([getOverview(), getDeployHistoryPageList(1, 8, null)]); setOverview(metric.data); setRecent(history.data.data || []) } finally { setLoading(false) } }
+  useEffect(() => { refresh() }, [])
+  useEffect(() => { if (!autoRefresh) return; const timer = window.setInterval(() => { void refresh() }, 30000); return () => window.clearInterval(timer) }, [autoRefresh])
+  const kpis = useMemo(() => [{ label: "服务总数", value: overview?.serviceCount ?? 0 }, { label: "目标主机", value: overview?.hostCount ?? 0 }, { label: "代理数量", value: overview?.agentCount ?? 0 }, { label: "累计部署", value: overview?.deployCount ?? 0 }], [overview])
+  const summary = overview?.statusSummary
+  const statuses = [{ label: "运行中", value: summary?.running ?? 0, tone: "success" as const }, { label: "已停止", value: summary?.stopped ?? 0, tone: "warning" as const }, { label: "未安装", value: summary?.notInstalled ?? 0, tone: "default" as const }, { label: "异常", value: summary?.error ?? 0, tone: "destructive" as const }]
+  return <div className="space-y-6"><div className="flex items-end justify-between"><div><h1 className="text-2xl font-semibold tracking-tight">运行概览</h1><p className="mt-1 text-sm text-muted-foreground">查看服务、目标机和最近部署状态。</p></div><div className="flex items-center gap-3"><label className="flex items-center gap-2 text-xs text-muted-foreground">自动刷新 <Switch checked={autoRefresh} onCheckedChange={setAutoRefresh} /></label><Button variant="outline" size="sm" onClick={() => void refresh()} disabled={loading}><RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />刷新</Button></div></div>
+    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">{kpis.map((item) => <Card key={item.label}><CardContent className="p-5"><div className="text-sm text-muted-foreground">{item.label}</div><div className="mt-2 text-3xl font-semibold">{item.value}</div></CardContent></Card>)}</div>
+    <Card><CardHeader><CardTitle>服务状态总览</CardTitle></CardHeader><CardContent><div className="grid grid-cols-2 gap-3 md:grid-cols-4">{statuses.map((item) => <div key={item.label} className="rounded-lg bg-muted p-4"><Badge variant={item.tone}>{item.label}</Badge><div className="mt-3 text-3xl font-semibold">{item.value}</div></div>)}</div></CardContent></Card>
+    <div className="grid gap-6 lg:grid-cols-3"><Card className="lg:col-span-2"><CardHeader><CardTitle>服务状态明细</CardTitle></CardHeader><CardContent><ServiceTable rows={overview?.services || []} /></CardContent></Card><div className="space-y-6"><Card><CardHeader><CardTitle>环境分布</CardTitle></CardHeader><CardContent className="space-y-4">{(overview?.environmentCount || []).length === 0 ? <p className="text-sm text-muted-foreground">暂无数据</p> : overview?.environmentCount.map((item) => <div key={item.environment}><div className="mb-1 flex justify-between text-sm"><span>{item.environment}</span><span className="text-muted-foreground">{item.count}</span></div><Progress value={overview.serviceCount ? item.count / overview.serviceCount * 100 : 0} /></div>)}</CardContent></Card><Card><CardHeader><CardTitle>最近部署</CardTitle></CardHeader><CardContent className="space-y-3">{recent.length === 0 ? <p className="text-sm text-muted-foreground">暂无部署记录</p> : recent.map((item) => <div key={item.id} className="border-b pb-3 last:border-0 last:pb-0"><div className="flex items-center justify-between gap-2 text-sm font-medium"><span>{item.serviceName}</span>{item.environment && <Badge variant="secondary">{item.environment}</Badge>}</div><div className="mt-1 text-xs text-muted-foreground">{dayjs(item.deployTime).format("YYYY-MM-DD HH:mm:ss")}</div>{item.comment && <div className="mt-1 text-xs text-muted-foreground">{item.comment}</div>}</div>)}</CardContent></Card></div></div>
+  </div>
+}
+function ServiceTable({ rows }: { rows: ServiceStatus[] }) { return <Table><TableHeader><TableRow>{["服务名称", "环境", "分组", "运行中", "已停止", "未安装", "异常"].map((label) => <TableHead key={label}>{label}</TableHead>)}</TableRow></TableHeader><TableBody>{rows.length === 0 ? <TableRow><TableCell colSpan={7} className="h-24 text-center text-muted-foreground">暂无数据</TableCell></TableRow> : rows.map((row) => <TableRow key={row.serviceId}><TableCell className="font-medium">{row.serviceName}</TableCell><TableCell>{row.environment || "-"}</TableCell><TableCell>{row.groupName || "-"}</TableCell><TableCell>{row.running}</TableCell><TableCell>{row.stopped}</TableCell><TableCell>{row.notInstalled}</TableCell><TableCell>{row.error}</TableCell></TableRow>)}</TableBody></Table> }
