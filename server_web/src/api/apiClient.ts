@@ -36,6 +36,10 @@ class ApiClient {
         return response;
       },
       (error: AxiosError) => {
+        // 允许调用方跳过全局错误提示，自行处理可预期的失败（如目标机 Agent 未启动）。
+        if ((error.config as { silent?: boolean } | undefined)?.silent) {
+          return Promise.reject(error);
+        }
         if (error.response) {
           switch (error.response.status) {
             case 400:

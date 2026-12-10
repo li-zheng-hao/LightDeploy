@@ -11,7 +11,8 @@ export const getAgentVersion = (targetId:number) => {
   return apiClient.get<VersionInfo>('/api/agent/version', {
     params: {
       targetId: targetId
-    }
+    },
+    silent: true
   })
 }
 
