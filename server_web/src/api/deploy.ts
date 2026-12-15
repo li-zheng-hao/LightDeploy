@@ -29,6 +29,9 @@ export const getTaskLogs = (taskId: string, after = 0) => {
 
 
 // 启动服务
+export const updateEnvironment = (serviceId: number, targetIds: number[], restart: boolean) =>
+  apiClient.post<{results: string[], failed: boolean}>("/api/deploy/update-environment", { serviceId, targetIds, restart })
+
 export const startService = (serviceId: number, targetIds: number[]) => {
   return apiClient.post('/api/deploy/start-service', { serviceId, targetIds })
 }

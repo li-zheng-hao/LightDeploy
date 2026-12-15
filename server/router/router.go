@@ -48,6 +48,7 @@ func RegisterRoutes(app *fiber.App) {
 	deployGroup.Post("/tasks", deploy.CreateDeployTask)
 	deployGroup.Get("/tasks/:taskId/logs", deploy.GetTaskLogs)
 	deployGroup.Post("/deploy-service", deploy.DeployService)
+	deployGroup.Post("/update-environment", deploy.UpdateEnvironment)
 	deployGroup.Post("/start-service", deploy.StartService)
 	deployGroup.Post("/stop-service", deploy.StopService)
 

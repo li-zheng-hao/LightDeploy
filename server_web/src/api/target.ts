@@ -15,6 +15,7 @@ export interface DeployTarget {
     // 目标操作系统类型 windows / linux
     osType?: string;
     healthCheckUrl?: string;
+    serviceEnvironment?: string;
     // 目标状态
     status?: string; //状态
     message?: string; //消息

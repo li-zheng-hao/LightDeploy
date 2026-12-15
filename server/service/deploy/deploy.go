@@ -324,6 +324,13 @@ func deployToTarget(ctx context.Context, target model.DeployTarget, service *mod
 	req.Body = io.NopCloser(body)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
+	if !service.OnlyCopyFile && target.ServiceEnvironment != nil && target.OsType != model.OsTypeLinux {
+		msg, err := SyncEnvironment(ctx, target, service.ServiceName, false)
+		if err != nil {
+			return err
+		}
+		sendMessage(target.Host + " 服务环境变量: " + msg)
+	}
 	client := &http.Client{Timeout: agentUploadTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -485,6 +492,13 @@ func (source *FastDeploySource) deployToTarget(ctx context.Context, target *mode
 
 	if len(compareResult.FileInfos) == 0 {
 		source.sendMessage(fmt.Sprintf("目标机器 %s 没有需要更新的文件", target.Host))
+		if !deployService.OnlyCopyFile && target.ServiceEnvironment != nil && target.OsType != model.OsTypeLinux {
+			msg, err := SyncEnvironment(ctx, *target, deployService.ServiceName, true)
+			if err != nil {
+				return err
+			}
+			source.sendMessage(target.Host + " 服务环境变量: " + msg)
+		}
 		return nil
 	}
 

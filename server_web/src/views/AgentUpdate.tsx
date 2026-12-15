@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { RefreshCw } from "lucide-react"
 import { toast } from "@/components/ui/sonner"
 import { getAgentVersion, getAllAgent, updateAgent } from "@/api/agent"
+import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog"
 import { Alert } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -26,9 +27,11 @@ function readErrorMessage(error: unknown) {
 export default function AgentUpdate() {
   const [agents, setAgents] = useState<Agent[]>([])
   const [selected, setSelected] = useState<number[]>([])
+  const [progress, setProgress] = useState<{ sent: number; total: number; host: string } | null>(null)
   const [loading, setLoading] = useState(false)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(10)
+  const fileInput = useRef<HTMLInputElement>(null)
   const [file, setFile] = useState<File | null>(null)
   const [retryTick, setRetryTick] = useState(0)
   // 记录已经请求过版本的 Agent，失败也不移除，避免失败后立即重复请求。
@@ -39,7 +42,8 @@ export default function AgentUpdate() {
     try {
       const response = await getAllAgent()
       requested.current.clear()
-      setAgents(response.data.map((item) => ({ ...item, version: "加载中..." })))
+      const sorted = [...response.data].sort((a, b) => a.host.localeCompare(b.host, "en", { numeric: true }))
+      setAgents(sorted.map((item) => ({ ...item, version: "加载中..." })))
       setPage(1)
     } catch {
       toast.error("获取 Agent 列表失败")
@@ -62,6 +66,7 @@ export default function AgentUpdate() {
   const firstFailure = failedAgents[0]?.versionError
 
   useEffect(() => {
+    if (loading) return
     pageAgents.forEach((agent) => {
       if (requested.current.has(agent.id)) return
       requested.current.add(agent.id)
@@ -78,7 +83,7 @@ export default function AgentUpdate() {
         })
     })
     // pageKey 表示当前页的 Agent 集合，分页或刷新后才需要重新请求。
-  }, [pageKey, retryTick])
+  }, [pageKey, retryTick, loading])
 
   const retryVersions = () => {
     requested.current.clear()
@@ -87,22 +92,56 @@ export default function AgentUpdate() {
   }
 
   const upload = async () => {
-    if (!file || !selected.length) return
+    if (loading || progress || !file || !selected.length) return
     if (!window.confirm(`确定要更新选中的 ${selected.length} 个 Agent 吗？`)) return
+    const total = selected.length
+    let sent = 0
+    let host = ""
     try {
       for (const targetId of selected) {
+        host = agents.find(agent => agent.id === targetId)?.host || `#${targetId}`
+        setProgress({ sent, total, host })
         await updateAgent({ file, agentServiceName: "LightDeployAgentV2", targetId })
+        sent++
       }
-      toast.success("更新文件上传成功")
+      setProgress({ sent, total, host })
+      toast.success(`已向 ${total} 台 Agent 发送更新指令`)
+      setSelected([])
       setFile(null)
+      if (fileInput.current) fileInput.current.value = ""
       await load()
-    } catch {
-      toast.error("更新文件上传失败")
+    } catch (error) {
+      setSelected(selected.slice(sent))
+      toast.error(`${host} 更新请求失败（已发送 ${sent}/${total}）：${readErrorMessage(error)}`)
+    } finally {
+      setProgress(null)
     }
   }
 
   return (
     <Card>
+      <Dialog open={progress !== null}>
+        {progress && (
+          <DialogContent className="max-w-sm [&>button]:hidden">
+            <DialogTitle className="flex items-center gap-2">
+              <RefreshCw className="h-5 w-5 animate-spin" aria-hidden="true" />
+              正在更新 Agent
+            </DialogTitle>
+            <DialogDescription aria-live="polite" className="break-all">
+              {progress.sent === progress.total
+                ? "指令已发送，正在刷新列表…"
+                : `正在向第 ${progress.sent + 1} 台发送更新请求：${progress.host}`}
+            </DialogDescription>
+            <div className="space-y-2">
+              <div className="flex justify-between text-sm tabular-nums">
+                <span>已发送 {progress.sent} / {progress.total} 台</span>
+                <span>{Math.floor(progress.sent * 100 / progress.total)}%</span>
+              </div>
+              <progress className="block h-2 w-full accent-primary" aria-label="批量发送进度" value={progress.sent} max={progress.total} />
+            </div>
+          </DialogContent>
+        )}
+      </Dialog>
       <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <CardTitle>Agent 管理</CardTitle>
@@ -186,8 +225,8 @@ export default function AgentUpdate() {
         )}
         <Alert>请选择要更新的 Agent，并上传新版本的程序文件。</Alert>
         <div className="flex flex-wrap items-center gap-3">
-          <input type="file" disabled={!selected.length} onChange={(event) => setFile(event.target.files?.[0] || null)} />
-          <Button disabled={!selected.length || !file} onClick={() => void upload()}>上传更新文件</Button>
+          <input ref={fileInput} type="file" disabled={!selected.length} onChange={(event) => setFile(event.target.files?.[0] || null)} />
+          <Button disabled={loading || !!progress || !selected.length || !file} onClick={() => void upload()}>上传更新文件</Button>
         </div>
       </CardContent>
     </Card>

@@ -3,6 +3,7 @@ package target
 import (
 	"ld_server/db"
 	"ld_server/model"
+	"ld_shared/dto"
 	"ld_shared/error_response"
 	"net/url"
 	"strings"
@@ -12,16 +13,17 @@ import (
 
 // CreateTargetRequest 创建部署目标的请求结构
 type CreateTargetRequest struct {
-	ServiceId      int    `json:"serviceId"`
-	Host           string `json:"host"`
-	Port           int    `json:"port"`
-	SecretKey      string `json:"secretKey"`
-	ServicePath    string `json:"servicePath"`
-	Comment        string `json:"comment"`
-	ExePath        string `json:"exePath"`
-	ExeParams      string `json:"exeParams"`
-	OsType         string `json:"osType"`
-	HealthCheckURL string `json:"healthCheckUrl"`
+	ServiceId          int     `json:"serviceId"`
+	Host               string  `json:"host"`
+	Port               int     `json:"port"`
+	SecretKey          string  `json:"secretKey"`
+	ServicePath        string  `json:"servicePath"`
+	Comment            string  `json:"comment"`
+	ExePath            string  `json:"exePath"`
+	ExeParams          string  `json:"exeParams"`
+	OsType             string  `json:"osType"`
+	ServiceEnvironment *string `json:"serviceEnvironment"`
+	HealthCheckURL     string  `json:"healthCheckUrl"`
 }
 
 // CreateTarget 创建部署目标
@@ -41,7 +43,12 @@ func CreateTarget(c *fiber.Ctx) error {
 	}
 
 	// 构建模型对象
-	target := model.DeployTarget{
+	if req.ServiceEnvironment != nil {
+		if _, err := dto.ParseEnvironment(*req.ServiceEnvironment); err != nil {
+			return error_response.NewErrorResponse(c, err.Error())
+		}
+	}
+	target := model.DeployTarget{ServiceEnvironment: req.ServiceEnvironment,
 		ServiceId:      req.ServiceId,
 		Host:           req.Host,
 		Port:           req.Port,

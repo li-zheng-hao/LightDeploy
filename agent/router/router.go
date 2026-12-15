@@ -29,6 +29,7 @@ func RegisterRoutes(app *fiber.App) {
 	deployGroup.Post("/deploy-windows-service", deploy.DeployWindowsService)
 	deployGroup.Post("/deploy-service", deploy.DeployWindowsService)
 	deployGroup.Post("/compare-files", deploy.CompareFiles)
+	deployGroup.Post("/update-environment", deploy.UpdateEnvironment)
 	deployGroup.Post("/start-service", deploy.StartService)
 	deployGroup.Post("/stop-service", deploy.StopService)
 
