@@ -5,7 +5,7 @@ import (
 )
 
 var (
-	VERSION = "1.3.3"
+	VERSION = "1.4.0"
 )
 
 func GetVersion(c *fiber.Ctx) error {
