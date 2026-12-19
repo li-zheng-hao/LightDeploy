@@ -6,9 +6,10 @@ import (
 )
 
 type EnvironmentRequest struct {
-	ServiceName string  `json:"serviceName"`
-	Environment *string `json:"serviceEnvironment"`
-	Restart     bool    `json:"restart"`
+	ServiceName      string  `json:"serviceName"`
+	Environment      *string `json:"serviceEnvironment"`
+	Restart          bool    `json:"restart"`
+	RestartIfChanged bool    `json:"restartIfChanged,omitempty"`
 }
 
 func ParseEnvironment(raw string) ([]string, error) {

@@ -28,6 +28,9 @@ func RegisterRoutes(app *fiber.App) {
 	// deploy-windows-service 为兼容旧接口保留，deploy-service 为通用别名
 	deployGroup.Post("/deploy-windows-service", deploy.DeployWindowsService)
 	deployGroup.Post("/deploy-service", deploy.DeployWindowsService)
+	deployGroup.Get("/capabilities", func(c *fiber.Ctx) error { return c.JSON(fiber.Map{"supportsStaging": true}) })
+	deployGroup.Post("/prepare", deploy.Prepare)
+	deployGroup.Post("/stage/:action", deploy.StageAction)
 	deployGroup.Post("/compare-files", deploy.CompareFiles)
 	deployGroup.Post("/update-environment", deploy.UpdateEnvironment)
 	deployGroup.Post("/start-service", deploy.StartService)

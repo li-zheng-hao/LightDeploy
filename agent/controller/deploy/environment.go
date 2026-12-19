@@ -18,8 +18,12 @@ func UpdateEnvironment(c *fiber.Ctx) error {
 		return error_response.NewErrorResponse(c, err.Error())
 	}
 	manager := service.NewManager()
-	if err = service.ApplyEnvironment(req.ServiceName, entries); err != nil {
+	needsRestart, err := service.ApplyEnvironment(req.ServiceName, entries)
+	if err != nil {
 		return error_response.NewErrorResponse(c, err.Error())
+	}
+	if req.Restart && req.RestartIfChanged && !needsRestart {
+		return c.JSON(fiber.Map{"message": "配置未变化，已跳过重启"})
 	}
 	if req.Restart {
 		running, err := manager.IsRunning(req.ServiceName)

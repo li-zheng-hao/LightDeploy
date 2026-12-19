@@ -8,6 +8,9 @@ import (
 	"ld_shared/filehash"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
+	"time"
 )
 
 var sourceFileHashes = filehash.NewCache(10000)
@@ -61,27 +64,37 @@ func (s *FastDeploySource) compareWithTarget(ctx context.Context, target model.D
 	}
 
 	// 只为目标端需要确认的文件计算哈希；后续目标通过缓存复用。
-	fileInfos := make([]dto.CompareFileInfo, 0, len(result.HashRequiredFileInfos))
-	for _, requested := range result.HashRequiredFileInfos {
+	start := time.Now()
+	fileInfos := make([]dto.CompareFileInfo, len(result.HashRequiredFileInfos))
+	err = filehash.Parallel(len(fileInfos), func(i int) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		requested := result.HashRequiredFileInfos[i]
 		info, ok := s.files[requested.FileRelativePath]
 		if !ok {
-			return nil, fmt.Errorf("目标机器请求校验未知文件: %s", requested.FileRelativePath)
+			return fmt.Errorf("目标机器请求校验未知文件: %s", requested.FileRelativePath)
 		}
 		path := filepath.Join(s.sourceDir, info.FileRelativePath)
 		if err := validateSourceFile(path, info); err != nil {
-			return nil, err
+			return err
 		}
 		hash, err := s.hashes.Hash(path)
 		if err != nil {
-			return nil, fmt.Errorf("计算源文件哈希失败 %s: %w", info.FileRelativePath, err)
+			return fmt.Errorf("计算源文件哈希失败 %s: %w", info.FileRelativePath, err)
 		}
 		if err := validateSourceFile(path, info); err != nil {
-			return nil, err
+			return err
 		}
 		info.ContentHash = hash
-		fileInfos = append(fileInfos, info)
+		fileInfos[i] = info
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	hashResult, err := compareFilesWithTarget(ctx, target, fileInfos)
+	s.sendMessage(fmt.Sprintf("%s 内容校验（含二次比较）%d 个文件，耗时 %s", target.Host, len(fileInfos), elapsed(start)))
 	if err != nil {
 		return nil, err
 	}
@@ -102,4 +115,57 @@ func validateSourceFile(path string, expected dto.CompareFileInfo) error {
 		return fmt.Errorf("收集文件信息后源文件发生变化，请重试发布: %s", expected.FileRelativePath)
 	}
 	return nil
+}
+
+// 作用域限定在一次发布内，调用方串行访问。每个路径只指向本次扫描的一个版本。
+type releasePackages struct {
+	dir   string
+	paths map[string]string
+}
+
+func (p *releasePackages) close() {
+	if p.dir != "" {
+		os.RemoveAll(p.dir)
+	}
+}
+
+func (p *releasePackages) get(s *FastDeploySource, changes []dto.CompareFileInfo) (string, error) {
+	names := make([]string, 0, len(changes))
+	for _, change := range changes {
+		names = append(names, change.FileRelativePath)
+	}
+	sort.Strings(names)
+	key := strings.Join(names, "\x00")
+	path, hit := p.paths[key]
+	files := make([]dto.CompareFileInfo, 0, len(names))
+	for i, name := range names {
+		file, ok := s.files[name]
+		if !ok || (i > 0 && names[i-1] == name) {
+			return "", fmt.Errorf("目标返回未知或重复文件: %s", name)
+		}
+		if hit {
+			if err := validateSourceFile(filepath.Join(s.sourceDir, name), file); err != nil {
+				return "", err
+			}
+		}
+		files = append(files, file)
+	}
+	if hit {
+		s.sendMessage(fmt.Sprintf("复用部署包：%d 个文件", len(files)))
+		return path, nil
+	}
+	if p.dir == "" {
+		dir, err := os.MkdirTemp("", "ld-fast-*")
+		if err != nil {
+			return "", err
+		}
+		p.dir = dir
+		p.paths = make(map[string]string)
+	}
+	path = filepath.Join(p.dir, fmt.Sprintf("%d.zip", len(p.paths)))
+	if err := buildPackage(s.sourceDir, path, files, s.sendMessage); err != nil {
+		return "", err
+	}
+	p.paths[key] = path
+	return path, nil
 }

@@ -12,9 +12,11 @@ import (
 )
 
 type DeployServiceRequest struct {
-	ServiceId int    `json:"serviceId"`
-	TargetIds []int  `json:"targetIds"`
-	Comment   string `json:"comment"`
+	PrepareConcurrency int    `json:"prepareConcurrency"`
+	DeployConcurrency  int    `json:"deployConcurrency"`
+	ServiceId          int    `json:"serviceId"`
+	TargetIds          []int  `json:"targetIds"`
+	Comment            string `json:"comment"`
 	// 快速模式，元数据初筛后按需校验文件内容
 	UseFastMode bool `json:"useFastMode"`
 	// 是否发送企业微信通知
@@ -51,7 +53,7 @@ func DeployService(c *fiber.Ctx) error {
 	}
 	defer release()
 
-	if err := deploy.RunRelease(context.Background(), deployService, *targets, deploy.ReleaseOptions{
+	if err := deploy.RunRelease(context.Background(), deployService, *targets, deploy.ReleaseOptions{PrepareConcurrency: request.PrepareConcurrency, DeployConcurrency: request.DeployConcurrency,
 		Comment:          request.Comment,
 		UseFastMode:      request.UseFastMode,
 		SendWecomNotify:  request.SendWecomNotify,

@@ -6,15 +6,20 @@ import (
 	"fmt"
 	"ld_server/model"
 	"ld_server/service/notify"
+	"log/slog"
 	"os"
+	"strings"
 	"sync"
+	"time"
 )
 
 type ReleaseOptions struct {
-	Comment          string
-	UseFastMode      bool
-	SendWecomNotify  bool
-	IncludeAgentLogs bool
+	PrepareConcurrency int
+	DeployConcurrency  int
+	Comment            string
+	UseFastMode        bool
+	SendWecomNotify    bool
+	IncludeAgentLogs   bool
 }
 
 var activeReleases sync.Map
@@ -31,22 +36,37 @@ func AcquireRelease(serviceID int) (release func(), err error) {
 
 // RunRelease executes a validated release. The caller holds its release lock.
 func RunRelease(ctx context.Context, service *model.DeployService, targets []model.DeployTarget, options ReleaseOptions, send func(string)) error {
+	start := time.Now()
 	deployErr := deployRelease(ctx, service, targets, options, send)
+	send(fmt.Sprintf("部署阶段总耗时 %s（%d 个目标）", elapsed(start), len(targets)))
 	if options.SendWecomNotify {
 		hosts := make([]string, 0, len(targets))
 		for _, target := range targets {
 			hosts = append(hosts, fmt.Sprintf("%s:%d", target.Host, target.Port))
 		}
-		_ = notify.SendDeployNotification(notify.DeployNotifyInfo{
+		info := notify.DeployNotifyInfo{
 			WebhookKey:   service.WecomWebhookKey,
 			Environment:  service.Environment,
 			GroupName:    service.GroupName,
 			ServiceName:  service.ServiceName,
 			Hosts:        hosts,
 			Success:      deployErr == nil,
-			Comment:      options.Comment,
+			Comment:      strings.Clone(options.Comment),
 			MentionUsers: service.WecomNotifyUsers,
-		}, send)
+		}
+		if strings.TrimSpace(info.WebhookKey) == "" {
+			send("未配置企业微信机器人Key，跳过通知")
+		} else if strings.ContainsAny(info.WebhookKey, "\r\n\t") {
+			send("企业微信通知发送失败，请检查机器人配置")
+		} else {
+			select {
+			case notificationQueue <- info:
+				send("企业微信通知已排队")
+			default:
+				send("企业微信通知队列已满，未发送")
+			}
+		}
+
 	}
 	if deployErr != nil {
 		send("部署失败: " + deployErr.Error())
@@ -62,42 +82,38 @@ func RunRelease(ctx context.Context, service *model.DeployService, targets []mod
 }
 
 func deployRelease(ctx context.Context, service *model.DeployService, targets []model.DeployTarget, options ReleaseOptions, send func(string)) error {
+	if options.PrepareConcurrency < 0 || options.PrepareConcurrency > 16 || options.DeployConcurrency < 0 || options.DeployConcurrency > 16 {
+		return errors.New("并发数必须为 1 至 16，0 使用默认配置")
+	}
+	var mu sync.Mutex
+	output := send
+	send = func(text string) { mu.Lock(); defer mu.Unlock(); output(text) }
 	if options.UseFastMode {
 		send("开始快速模式部署")
+		start := time.Now()
 		source, err := NewFastDeploySource(service.ProjectPath, service.IgnoreFileRegex, send)
 		if err != nil {
 			return err
 		}
-		for _, target := range targets {
-			send(fmt.Sprintf("开始处理目标机器: %s", target.Host))
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := source.deployToTarget(ctx, &target, service, options.IncludeAgentLogs); err != nil {
-				return err
-			}
-			if err := checkTargetHealth(ctx, target, send); err != nil {
-				return err
-			}
-		}
-		return nil
+		send(fmt.Sprintf("扫描源文件 %d 个，耗时 %s", len(source.fileInfos), elapsed(start)))
+		return runPlans(ctx, service, targets, options, source, "", send)
 	}
-
-	tempDir, zipFilePath, err := PrepareDeployPackage(service, send)
+	tempDir, path, err := PrepareDeployPackage(service, send)
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tempDir)
-	for _, target := range targets {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := deployToTarget(ctx, target, service, zipFilePath, options.IncludeAgentLogs, send); err != nil {
-			return err
-		}
-		if err := checkTargetHealth(ctx, target, send); err != nil {
-			return err
-		}
-	}
-	return nil
+	return runPlans(ctx, service, targets, options, nil, path, send)
 }
+
+var notificationQueue = make(chan notify.DeployNotifyInfo, 64)
+
+func init() {
+	go func() {
+		for info := range notificationQueue {
+			_ = notify.SendDeployNotification(info, func(msg string) { slog.Info(msg) })
+		}
+	}()
+}
+
+func elapsed(start time.Time) time.Duration { return time.Since(start).Round(time.Microsecond) }

@@ -14,6 +14,7 @@ type CompareFileInfo struct {
 	ContentHash      string `json:"ContentHash,omitempty"`
 }
 type CompareFilesResponse struct {
+	SupportsStaging       bool              `json:"supportsStaging,omitempty"`
 	FileInfos             []CompareFileInfo `json:"fileInfos"`
 	HashRequiredFileInfos []CompareFileInfo `json:"hashRequiredFileInfos,omitempty"`
 	SupportsContentHash   bool              `json:"supportsContentHash"`

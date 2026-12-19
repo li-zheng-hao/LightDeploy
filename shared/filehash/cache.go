@@ -18,9 +18,11 @@ type entry struct {
 }
 
 // Cache 按文件身份、大小和纳秒修改时间复用 SHA-256，使用 LRU 限制内存占用。
-// 同一个缓存串行读取文件，避免并发发布重复计算并争用磁盘。
+// 仅合并相同路径的在途计算，磁盘读取不占用 LRU 锁。
 type Cache struct {
 	mu       sync.Mutex
+	pending  map[string]chan struct{}
+	slots    chan struct{}
 	capacity int
 	entries  map[string]*list.Element
 	recent   *list.List
@@ -32,10 +34,10 @@ func NewCache(capacity int) *Cache {
 		capacity = 1
 	}
 	return &Cache{
-		capacity: capacity,
-		entries:  make(map[string]*list.Element),
-		recent:   list.New(),
-		compute:  hashFile,
+		pending: make(map[string]chan struct{}), slots: make(chan struct{}, 4), capacity: capacity,
+		entries: make(map[string]*list.Element),
+		recent:  list.New(),
+		compute: hashFile,
 	}
 }
 
@@ -44,42 +46,76 @@ func (c *Cache) Hash(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	info, err := os.Stat(path)
-	if err != nil {
-		c.remove(path)
-		return "", err
-	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("不是普通文件: %s", path)
-	}
-	if element, ok := c.entries[path]; ok {
-		cached := element.Value.(entry)
-		if sameFileVersion(cached.info, info) {
-			c.recent.MoveToFront(element)
-			return cached.hash, nil
+	for {
+		info, err := os.Stat(path)
+		if err != nil {
+			return "", err
 		}
-		c.remove(path)
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("不是普通文件: %s", path)
+		}
+		c.mu.Lock()
+		if el := c.entries[path]; el != nil {
+			cached := el.Value.(entry)
+			if sameFileVersion(cached.info, info) {
+				c.recent.MoveToFront(el)
+				c.mu.Unlock()
+				return cached.hash, nil
+			}
+			c.remove(path)
+		}
+		if done := c.pending[path]; done != nil {
+			c.mu.Unlock()
+			<-done
+			continue
+		}
+		done := make(chan struct{})
+		c.pending[path] = done
+		c.mu.Unlock()
+		c.slots <- struct{}{}
+		hash, err := c.compute(path)
+		<-c.slots
+		if err == nil {
+			var now os.FileInfo
+			now, err = os.Stat(path)
+			if err == nil && !sameFileVersion(info, now) {
+				err = fmt.Errorf("计算哈希时文件发生变化，请重试发布: %s", path)
+			}
+		}
+		c.mu.Lock()
+		delete(c.pending, path)
+		close(done)
+		if err == nil {
+			c.entries[path] = c.recent.PushFront(entry{path, info, hash})
+			if c.recent.Len() > c.capacity {
+				c.remove(c.recent.Back().Value.(entry).path)
+			}
+		}
+		c.mu.Unlock()
+		return hash, err
 	}
+}
 
-	hash, err := c.compute(path)
-	if err != nil {
-		return "", err
+// Parallel 以固定数量的工作协程按索引处理独立文件，保持结果顺序。
+func Parallel(n int, run func(int) error) error {
+	var wg sync.WaitGroup
+	var once sync.Once
+	var first error
+	workers := min(n, 4)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := i; j < n; j += workers {
+				if err := run(j); err != nil {
+					once.Do(func() { first = err })
+					return
+				}
+			}
+		}()
 	}
-	currentInfo, err := os.Stat(path)
-	if err != nil {
-		return "", err
-	}
-	if !sameFileVersion(info, currentInfo) {
-		return "", fmt.Errorf("计算哈希时文件发生变化，请重试发布: %s", path)
-	}
-	c.entries[path] = c.recent.PushFront(entry{path: path, info: currentInfo, hash: hash})
-	if c.recent.Len() > c.capacity {
-		c.remove(c.recent.Back().Value.(entry).path)
-	}
-	return hash, nil
+	wg.Wait()
+	return first
 }
 
 func (c *Cache) remove(path string) {

@@ -38,22 +38,25 @@ func CompareFiles(c *fiber.Ctx) error {
 	}
 	var differentFiles []dto.CompareFileInfo
 	var hashRequiredFiles []dto.CompareFileInfo
-	for _, fileInfo := range request.FileInfos {
+	different := make([]bool, len(request.FileInfos))
+	needHash := make([]bool, len(request.FileInfos))
+	err := filehash.Parallel(len(request.FileInfos), func(i int) error {
+		fileInfo := request.FileInfos[i]
 		filePath := filepath.Join(request.ServicePath, fileInfo.FileRelativePath)
 		localFileInfo, err := os.Stat(filePath)
 		if os.IsNotExist(err) {
 			// 本地文件不存在，认为是不同的
-			differentFiles = append(differentFiles, fileInfo)
-			continue
+			different[i] = true
+			return nil
 		}
 		if err != nil {
-			return error_response.NewErrorResponse(c, fmt.Sprintf("读取目标文件信息失败 %s: %v", fileInfo.FileRelativePath, err))
+			return fmt.Errorf("读取目标文件信息失败 %s: %v", fileInfo.FileRelativePath, err)
 		}
 
 		// 对比文件大小
 		if !localFileInfo.Mode().IsRegular() || localFileInfo.Size() != fileInfo.FileSize {
-			differentFiles = append(differentFiles, fileInfo)
-			continue
+			different[i] = true
+			return nil
 		}
 
 		if request.UseContentHash {
@@ -62,31 +65,41 @@ func CompareFiles(c *fiber.Ctx) error {
 				if err != nil {
 					// 目标文件可能被运行中的程序写入；无法确认一致时直接更新。
 					slog.Warn("目标文件内容校验失败，标记为需要更新", "file", fileInfo.FileRelativePath, "error", err)
-					differentFiles = append(differentFiles, fileInfo)
-					continue
+					different[i] = true
+					return nil
 				}
 				if localHash != fileInfo.ContentHash {
-					differentFiles = append(differentFiles, fileInfo)
+					different[i] = true
 				}
 			} else if !sameModifyTime(localFileInfo, fileInfo) {
 				// 第一轮只筛选，不读取文件内容；第二轮收到源哈希后再校验。
-				hashRequiredFiles = append(hashRequiredFiles, fileInfo)
+				needHash[i] = true
 			}
-			continue
+			return nil
 		}
 
 		// 对比修改时间，如果差距大于5秒则认为不同
 		localModTime := localFileInfo.ModTime().Unix()
 		if math.Abs(float64(localModTime-fileInfo.ModifyTimeStamp)) > 5 {
-			differentFiles = append(differentFiles, fileInfo)
-			continue
+			different[i] = true
+			return nil
+		}
+		return nil
+	})
+	if err != nil {
+		return error_response.NewErrorResponse(c, err.Error())
+	}
+	for i, info := range request.FileInfos {
+		if different[i] {
+			differentFiles = append(differentFiles, info)
+		} else if needHash[i] {
+			hashRequiredFiles = append(hashRequiredFiles, info)
 		}
 	}
-
 	return c.JSON(dto.CompareFilesResponse{
 		FileInfos:             differentFiles,
 		HashRequiredFileInfos: hashRequiredFiles,
-		SupportsContentHash:   true,
+		SupportsStaging:       true, SupportsContentHash: true,
 	})
 }
 

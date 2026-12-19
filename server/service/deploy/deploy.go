@@ -14,14 +14,13 @@ import (
 	"ld_shared/zip"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/google/uuid"
 )
 
 const (
@@ -121,96 +120,35 @@ func ValidateDeployRequest(serviceId int, targetIds []int) (*model.DeployService
 // PrepareDeployPackage 准备部署包
 func PrepareDeployPackage(service *model.DeployService, senders ...func(string)) (string, string, error) {
 	sendMessage := deployLogger(senders)
-	executablePath, err := os.Executable()
+	started := time.Now()
+	files, err := CollectSourceFileInfos(service.ProjectPath, service.IgnoreFileRegex)
 	if err != nil {
-		return "", "", fmt.Errorf("获取当前程序路径失败: %v", err)
+		return "", "", err
 	}
-
-	tempDir := filepath.Join(filepath.Dir(executablePath), "ld_deploy_temp", uuid.New().String())
-	if err := os.MkdirAll(tempDir, 0755); err != nil {
-		return "", "", fmt.Errorf("创建临时目录失败: %v", err)
-	}
-
-	zipFilePath := filepath.Join(tempDir, "deploy.zip")
-
-	sendMessage("开始压缩文件")
-	// 先过滤文件再压缩
-	filteredDir, err := prepareFilteredDirectory(service.ProjectPath, service.IgnoreFileRegex, tempDir)
+	sendMessage(fmt.Sprintf("扫描源文件 %d 个，耗时 %s", len(files), elapsed(started)))
+	dir, err := os.MkdirTemp("", "ld-release-*")
 	if err != nil {
-		os.RemoveAll(tempDir)
-		return "", "", fmt.Errorf("准备过滤目录失败: %v", err)
+		return "", "", err
 	}
-	defer os.RemoveAll(filteredDir)
-
-	if err := zip.CompressFolderWithLevel(filteredDir, zipFilePath, 3); err != nil {
-		os.RemoveAll(tempDir)
-		return "", "", fmt.Errorf("压缩部署包失败: %w", err)
+	path := filepath.Join(dir, "deploy.zip")
+	if err := buildPackage(service.ProjectPath, path, files, sendMessage); err != nil {
+		os.RemoveAll(dir)
+		return "", "", err
 	}
-	sendMessage("压缩完成")
-
-	if fileInfo, err := os.Stat(zipFilePath); err == nil {
-		sizeMB := float64(fileInfo.Size()) / 1024 / 1024
-		sendMessage(fmt.Sprintf("压缩包大小: %.4f MB", sizeMB))
-	}
-
-	return tempDir, zipFilePath, nil
+	return dir, path, nil
 }
 
-func prepareFilteredDirectory(projectPath string, ignoreFileRegex string, tempDir string) (string, error) {
-	var re *regexp.Regexp
-	var err error
-	// 当 ignoreFileRegex 为空时，不进行正则编译与匹配
-	if strings.TrimSpace(ignoreFileRegex) != "" {
-		re, err = regexp.Compile(ignoreFileRegex)
-		if err != nil {
-			return "", fmt.Errorf("编译正则表达式失败: %v", err)
-		}
+func buildPackage(root, path string, files []dto.CompareFileInfo, send func(string)) error {
+	start := time.Now()
+	if err := zip.CompressFiles(root, path, files, 3); err != nil {
+		return fmt.Errorf("压缩部署包失败: %w", err)
 	}
-
-	filteredDir := filepath.Join(tempDir, "filtered")
-	// 确保过滤目录是干净的
-	if _, statErr := os.Stat(filteredDir); statErr == nil {
-		if rmErr := os.RemoveAll(filteredDir); rmErr != nil {
-			return "", fmt.Errorf("清理过滤目录失败: %v", rmErr)
-		}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
 	}
-	if err := os.MkdirAll(filteredDir, 0755); err != nil {
-		return "", fmt.Errorf("创建过滤目录失败: %v", err)
-	}
-
-	err = filepath.Walk(projectPath, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		// 跳过自身生成的过滤目录，避免递归复制
-		if info.IsDir() {
-			if path == filteredDir {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
-		if !info.IsDir() {
-			relPath, err := filepath.Rel(projectPath, path)
-			if err != nil {
-				return err
-			}
-			if re != nil && re.MatchString(relPath) {
-				return nil
-			}
-			// 复制文件到过滤目录中保持相对路径
-			dstPath := filepath.Join(filteredDir, relPath)
-			if mkErr := os.MkdirAll(filepath.Dir(dstPath), 0755); mkErr != nil {
-				return mkErr
-			}
-			if cpErr := copyFile(path, dstPath); cpErr != nil {
-				return cpErr
-			}
-		}
-		return nil
-	})
-
-	return filteredDir, err
+	send(fmt.Sprintf("压缩完成：%d 个文件，%.2f MiB，耗时 %s", len(files), float64(info.Size())/(1<<20), elapsed(start)))
+	return nil
 }
 
 // agentSSEConnection 用于管理agent SSE连接
@@ -224,9 +162,21 @@ type agentSSEConnection struct {
 func connectToAgentSSE(host string, port int, senders ...func(string)) (*agentSSEConnection, error) {
 	sendMessage := deployLogger(senders)
 	client := &http.Client{
-		Timeout: time.Minute * 5,
+		Timeout: time.Minute * 5, Transport: &http.Transport{ResponseHeaderTimeout: 2 * time.Second, DisableKeepAlives: true},
 	}
-	resp, err := client.Get(fmt.Sprintf("http://%s:%d/api/sse/sse", host, port))
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(2*time.Second, cancel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%s:%d/api/sse/sse", host, port), nil)
+	if err != nil {
+		timer.Stop()
+		cancel()
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	timer.Stop()
+	if err != nil || resp.StatusCode != http.StatusOK {
+		cancel()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("连接agent SSE失败: %v", err)
 	}
@@ -240,6 +190,7 @@ func connectToAgentSSE(host string, port int, senders ...func(string)) (*agentSS
 	}
 
 	go func() {
+		defer cancel()
 		defer closeAgentSSE(conn)
 		reader := bufio.NewReader(resp.Body)
 		for {
@@ -303,26 +254,9 @@ func deployToTarget(ctx context.Context, target model.DeployTarget, service *mod
 		return fmt.Errorf("创建HTTP请求失败: %v", err)
 	}
 
-	body := &bytes.Buffer{}
-	writer := multipart.NewWriter(body)
-	part, err := writer.CreateFormFile("file", "deploy.zip")
-	if err != nil {
-		return fmt.Errorf("创建表单失败: %v", err)
+	if err := setDeploymentBody(req, file, target, service); err != nil {
+		return fmt.Errorf("准备部署表单失败: %w", err)
 	}
-
-	_, err = io.Copy(part, file)
-	if err != nil {
-		return fmt.Errorf("复制文件失败: %v", err)
-	}
-
-	writer.WriteField("serviceName", service.ServiceName)
-	writer.WriteField("servicePath", target.ServicePath)
-	writer.WriteField("exePath", target.ExePath)
-	writer.WriteField("onlyCopyFile", fmt.Sprintf("%v", service.OnlyCopyFile))
-	writer.Close()
-
-	req.Body = io.NopCloser(body)
-	req.Header.Set("Content-Type", writer.FormDataContentType())
 
 	if !service.OnlyCopyFile && target.ServiceEnvironment != nil && target.OsType != model.OsTypeLinux {
 		msg, err := SyncEnvironment(ctx, target, service.ServiceName, false)
@@ -332,7 +266,23 @@ func deployToTarget(ctx context.Context, target model.DeployTarget, service *mod
 		sendMessage(target.Host + " 服务环境变量: " + msg)
 	}
 	client := &http.Client{Timeout: agentUploadTimeout}
-	resp, err := client.Do(req)
+	started := time.Now()
+	written := make(chan time.Duration, 1)
+	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+		if info.Err == nil {
+			select {
+			case written <- elapsed(started):
+			default:
+			}
+		}
+	}}
+	resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+	select {
+	case duration := <-written:
+		sendMessage(fmt.Sprintf("%s 上传请求写出耗时 %s", target.Host, duration))
+	default:
+	}
+	sendMessage(fmt.Sprintf("%s 部署请求总耗时（含 Agent 执行）%s", target.Host, elapsed(started)))
 	if err != nil {
 		return fmt.Errorf("部署请求中断，目标结果未知，请核对目标状态后再决定是否重试: %w", err)
 	}
@@ -343,7 +293,40 @@ func deployToTarget(ctx context.Context, target model.DeployTarget, service *mod
 		return fmt.Errorf("部署失败，状态码：%d，错误：%s", resp.StatusCode, string(bodyBytes))
 	}
 
+	if timings := resp.Header.Get("Server-Timing"); timings != "" {
+		sendMessage(fmt.Sprintf("%s Agent 耗时（毫秒）: %s", target.Host, timings))
+	}
 	sendMessage("部署完成:" + target.Host)
+	return nil
+}
+
+// 仅缓存 multipart 边界和字段；文件在发送时读取，保留明确长度以支持旧 Agent。
+func setDeploymentBody(req *http.Request, file *os.File, target model.DeployTarget, service *model.DeployService) error {
+	return SetUploadBody(req, file, [][2]string{{"serviceName", service.ServiceName}, {"servicePath", target.ServicePath}, {"exePath", target.ExePath}, {"onlyCopyFile", fmt.Sprint(service.OnlyCopyFile)}})
+}
+func SetUploadBody(req *http.Request, file *os.File, fields [][2]string) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	if _, err := writer.CreateFormFile("file", "deploy.zip"); err != nil {
+		return err
+	}
+	split := form.Len()
+	for _, field := range fields {
+		if err := writer.WriteField(field[0], field[1]); err != nil {
+			return err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return err
+	}
+	data := form.Bytes()
+	req.Body = io.NopCloser(io.MultiReader(bytes.NewReader(data[:split]), file, bytes.NewReader(data[split:])))
+	req.ContentLength = int64(len(data)) + info.Size()
+	req.Header.Set("Content-Type", writer.FormDataContentType())
 	return nil
 }
 
@@ -445,111 +428,7 @@ func compareFilesWithTarget(ctx context.Context, target model.DeployTarget, file
 	return &compareResult, nil
 }
 
-// PrepareUpdateFiles 准备需要更新的文件
-func PrepareUpdateFiles(sourceDir string, compareResult *dto.CompareFilesResponse) (string, error) {
-	if len(compareResult.FileInfos) == 0 {
-		return "", nil
-	}
-
-	// 创建新的临时目录
-	executablePath, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	newTempDir := filepath.Join(filepath.Dir(executablePath), "ld_deploy_temp", fmt.Sprintf("filtered_%s", uuid.New().String()))
-	if err := os.MkdirAll(newTempDir, 0755); err != nil {
-		return "", err
-	}
-
-	// 复制需要更新的文件
-	for _, file := range compareResult.FileInfos {
-		srcPath := filepath.Join(sourceDir, file.FileRelativePath)
-		dstPath := filepath.Join(newTempDir, file.FileRelativePath)
-
-		if err := os.MkdirAll(filepath.Dir(dstPath), 0755); err != nil {
-			return "", err
-		}
-
-		if err := copyFile(srcPath, dstPath); err != nil {
-			return "", err
-		}
-	}
-
-	return newTempDir, nil
-}
-
-// DeployToTarget 快速部署到目标机器，复用本次发布的源文件清单和哈希缓存。
+// DeployToTarget 单目标调用的包只保留到本次调用结束。
 func (source *FastDeploySource) DeployToTarget(target *model.DeployTarget, deployService *model.DeployService) error {
-	return source.deployToTarget(context.Background(), target, deployService, true)
-}
-
-func (source *FastDeploySource) deployToTarget(ctx context.Context, target *model.DeployTarget, deployService *model.DeployService, agentLogs bool) error {
-	// 比较文件
-	compareResult, err := source.compareWithTarget(ctx, *target)
-	if err != nil {
-		return fmt.Errorf("比较文件失败: %v", err)
-	}
-
-	if len(compareResult.FileInfos) == 0 {
-		source.sendMessage(fmt.Sprintf("目标机器 %s 没有需要更新的文件", target.Host))
-		if !deployService.OnlyCopyFile && target.ServiceEnvironment != nil && target.OsType != model.OsTypeLinux {
-			msg, err := SyncEnvironment(ctx, *target, deployService.ServiceName, true)
-			if err != nil {
-				return err
-			}
-			source.sendMessage(target.Host + " 服务环境变量: " + msg)
-		}
-		return nil
-	}
-
-	// 准备更新文件
-	filteredDir, err := PrepareUpdateFiles(source.sourceDir, compareResult)
-	if err != nil {
-		return fmt.Errorf("准备更新文件失败: %v", err)
-	}
-	if filteredDir == "" {
-		return nil
-	}
-	defer os.RemoveAll(filteredDir)
-
-	// 打包文件
-	zipFilePath := filepath.Join(filepath.Dir(source.sourceDir), fmt.Sprintf("deploy_%s.zip", uuid.New().String()))
-	if err := zip.CompressFolderWithLevel(filteredDir, zipFilePath, 3); err != nil {
-		return fmt.Errorf("压缩文件失败: %v", err)
-	}
-	defer os.Remove(zipFilePath)
-	fileNames := make([]string, 0, len(compareResult.FileInfos))
-	for _, fileInfo := range compareResult.FileInfos {
-		fileNames = append(fileNames, fileInfo.FileRelativePath)
-	}
-	source.sendMessage(fmt.Sprintf("目标机器 %s 需要更新 %d 个文件: %s", target.Host, len(compareResult.FileInfos), strings.Join(fileNames, ", ")))
-
-	// 部署到目标机器
-	if err := deployToTarget(ctx, *target, deployService, zipFilePath, agentLogs, source.sendMessage); err != nil {
-		return fmt.Errorf("部署到目标机器 %s 失败: %v", target.Host, err)
-	}
-
-	return nil
-}
-
-func copyFile(src, dst string) error {
-	// 读取源文件
-	input, err := os.ReadFile(src)
-	if err != nil {
-		return err
-	}
-
-	// 写入目标文件
-	if err := os.WriteFile(dst, input, 0644); err != nil {
-		return err
-	}
-
-	// 获取源文件信息
-	srcInfo, err := os.Stat(src)
-	if err != nil {
-		return err
-	}
-
-	// 设置目标文件修改时间
-	return os.Chtimes(dst, srcInfo.ModTime(), srcInfo.ModTime())
+	return runPlans(context.Background(), deployService, []model.DeployTarget{*target}, ReleaseOptions{UseFastMode: true, IncludeAgentLogs: true}, source, "", source.sendMessage)
 }

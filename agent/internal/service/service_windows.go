@@ -63,7 +63,15 @@ func (m *windowsManager) Start(serviceName string) error {
 	}
 	defer s.Close()
 
-	return s.Start()
+	environmentMu.Lock()
+	defer environmentMu.Unlock()
+	if err := s.Start(); err != nil {
+		return err
+	}
+	if err := clearEnvironmentPending(serviceName); err != nil {
+		slog.Warn("清理环境变量待重启标记失败", "error", err)
+	}
+	return nil
 }
 
 // Stop 停止 Windows 服务
@@ -98,7 +106,7 @@ func (m *windowsManager) StopAndWait(ctx context.Context, serviceName string) er
 		}
 		defer s.Close()
 
-		return stopWindowsService(ctx, s, time.Second)
+		return stopWindowsService(ctx, s, 100*time.Millisecond)
 	})
 }
 
@@ -126,6 +134,7 @@ type windowsServiceControl interface {
 }
 
 func stopWindowsService(ctx context.Context, service windowsServiceControl, interval time.Duration) error {
+	started := time.Now()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	stopRequested := false
@@ -166,6 +175,13 @@ func stopWindowsService(ctx context.Context, service windowsServiceControl, inte
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
+			if interval == 100*time.Millisecond && time.Since(started) >= 2*time.Second {
+				interval = 250 * time.Millisecond
+				ticker.Reset(interval)
+			} else if interval == 250*time.Millisecond && time.Since(started) >= 10*time.Second {
+				interval = 500 * time.Millisecond
+				ticker.Reset(interval)
+			}
 		}
 	}
 }

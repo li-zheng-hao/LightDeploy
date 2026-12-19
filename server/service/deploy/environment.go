@@ -13,10 +13,14 @@ import (
 )
 
 func SyncEnvironment(ctx context.Context, target model.DeployTarget, name string, restart bool) (string, error) {
+	return syncEnvironment(ctx, target, name, restart, false)
+}
+
+func syncEnvironment(ctx context.Context, target model.DeployTarget, name string, restart, onlyIfChanged bool) (string, error) {
 	if target.OsType == model.OsTypeLinux || target.ServiceEnvironment == nil {
 		return "未配置，已跳过", nil
 	}
-	data, err := json.Marshal(dto.EnvironmentRequest{ServiceName: name, Environment: target.ServiceEnvironment, Restart: restart})
+	data, err := json.Marshal(dto.EnvironmentRequest{ServiceName: name, Environment: target.ServiceEnvironment, Restart: restart, RestartIfChanged: onlyIfChanged})
 	if err != nil {
 		return "", err
 	}

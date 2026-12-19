@@ -1,13 +1,12 @@
 package service
 
 import (
-	"bytes"
 	"fmt"
 	"io"
-	"mime/multipart"
+
 	"net/http"
 	"os"
-	"path/filepath"
+
 	"time"
 
 	"ld_server/service/deploy"
@@ -50,49 +49,30 @@ func InstallService(c *fiber.Ctx) error {
 		if err != nil {
 			return error_response.NewErrorResponse(c, fmt.Sprintf("打开文件失败: %v", err))
 		}
-		defer file.Close()
-
-		// 创建请求
 		url := fmt.Sprintf("http://%s:%d/api/service/install-service", target.Host, target.Port)
-		body := &bytes.Buffer{}
-		writer := multipart.NewWriter(body)
-
-		// 添加文件
-		part, err := writer.CreateFormFile("file", filepath.Base(zipFilePath))
+		req, err := http.NewRequestWithContext(c.UserContext(), http.MethodPost, url, nil)
+		if err == nil {
+			err = deploy.SetUploadBody(req, file, [][2]string{{"serviceName", deployService.ServiceName}, {"exePath", target.ExePath}, {"servicePath", target.ServicePath}, {"exeParams", target.ExeParams}})
+		}
 		if err != nil {
-			return error_response.NewErrorResponse(c, fmt.Sprintf("创建form文件失败: %v", err))
+			file.Close()
+			return error_response.NewErrorResponse(c, err.Error())
 		}
-		if _, err := io.Copy(part, file); err != nil {
-			return error_response.NewErrorResponse(c, fmt.Sprintf("复制文件失败: %v", err))
-		}
-
-		// 添加其他字段
-		writer.WriteField("serviceName", deployService.ServiceName)
-		writer.WriteField("exePath", target.ExePath)
-		writer.WriteField("servicePath", target.ServicePath)
-		writer.WriteField("exeParams", target.ExeParams)
-		writer.Close()
-
-		// 发送请求
-		req, err := http.NewRequest("POST", url, body)
-		if err != nil {
-			return error_response.NewErrorResponse(c, fmt.Sprintf("创建请求失败: %v", err))
-		}
-		req.Header.Set("Content-Type", writer.FormDataContentType())
-
 		client := &http.Client{
 			Timeout: 5 * time.Minute,
 		}
 		resp, err := client.Do(req)
+		file.Close()
 		if err != nil {
 			return error_response.NewErrorResponse(c, fmt.Sprintf("请求失败: %v", err))
 		}
-		defer resp.Body.Close()
 
 		if resp.StatusCode != http.StatusOK {
-			bodyBytes, _ := io.ReadAll(resp.Body)
+			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
 			return error_response.NewErrorResponse(c, fmt.Sprintf("安装服务失败: %s", string(bodyBytes)))
 		}
+		resp.Body.Close()
 	}
 
 	return c.JSON(fiber.Map{

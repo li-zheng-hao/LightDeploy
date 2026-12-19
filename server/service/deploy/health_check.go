@@ -14,6 +14,8 @@ func checkTargetHealth(ctx context.Context, target model.DeployTarget, send func
 	if target.HealthCheckURL == "" {
 		return nil
 	}
+	start := time.Now()
+	defer func() { send(fmt.Sprintf("%s 健康检查耗时 %s", target.Host, elapsed(start))) }()
 	checkCtx, cancel := context.WithTimeout(ctx, targetHealthTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(checkCtx, http.MethodGet, target.HealthCheckURL, nil)
@@ -42,7 +44,11 @@ func checkTargetHealth(ctx context.Context, target model.DeployTarget, send func
 			lastResult = "请求失败"
 		}
 
-		timer := time.NewTimer(time.Second)
+		interval := time.Second
+		if time.Since(start) < 2*time.Second {
+			interval = 250 * time.Millisecond
+		}
+		timer := time.NewTimer(interval)
 		select {
 		case <-timer.C:
 		case <-checkCtx.Done():

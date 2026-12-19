@@ -15,8 +15,8 @@ export const getDeployHistory = (serviceId: string|number) => {
 }
 
 // 部署服务
-export const deployService = (serviceId: number, targetIds: number[], comment: string, useFastMode: boolean, sendWecomNotify: boolean, taskId: string) => {
-  return apiClient.post('/api/deploy/deploy-service', { serviceId, targetIds, comment, useFastMode, sendWecomNotify, taskId })
+export const deployService = (serviceId: number, targetIds: number[], comment: string, useFastMode: boolean, sendWecomNotify: boolean, taskId: string, prepareConcurrency = 3, deployConcurrency = 1) => {
+  return apiClient.post('/api/deploy/deploy-service', { serviceId, targetIds, comment, useFastMode, sendWecomNotify, taskId, prepareConcurrency, deployConcurrency })
 }
 
 export const createDeployTask = () => {

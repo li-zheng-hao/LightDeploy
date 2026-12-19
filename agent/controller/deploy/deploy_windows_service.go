@@ -69,12 +69,19 @@ func DeployWindowsService(c *fiber.Ctx) error {
 	}
 
 	manager := service.NewManager()
+	var timings []string
+	record := func(stage string, started time.Time) {
+		timings = append(timings, fmt.Sprintf("%s;dur=%.2f", stage, time.Since(started).Seconds()*1000))
+		c.Set("Server-Timing", strings.Join(timings, ", "))
+	}
 
 	if !request.OnlyCopyFile {
 		slog.Info("等待服务停止", "serviceName", request.ServiceName)
 		sse.SendMessage("等待服务停止: " + request.ServiceName)
 		ctx, cancel := context.WithTimeout(c.UserContext(), deploymentStepTimeout)
+		started := time.Now()
 		err := manager.StopAndWait(ctx, request.ServiceName)
+		record("stop", started)
 		cancel()
 		if err != nil {
 			slog.Error("停止服务失败", "error", err)
@@ -89,9 +96,12 @@ func DeployWindowsService(c *fiber.Ctx) error {
 	}
 
 	slog.Info("开始解压文件", "targetPath", request.ServicePath)
-	if err := retryDeploymentStep("解压文件", deploymentStepTimeout, 3*time.Second, func() error {
+	unzipStart := time.Now()
+	err = retryDeploymentStep("解压文件", deploymentStepTimeout, 3*time.Second, func() error {
 		return zip.UncompressZipReader(archive, request.ZipFile.Size, request.ServicePath)
-	}); err != nil {
+	})
+	record("unzip", unzipStart)
+	if err != nil {
 		slog.Error("解压文件最终失败", "error", err)
 		sse.SendMessage("解压文件最终失败: " + err.Error())
 		return error_response.NewErrorResponse(c, err.Error())
@@ -108,9 +118,12 @@ func DeployWindowsService(c *fiber.Ctx) error {
 
 	if !request.OnlyCopyFile {
 		slog.Info("准备启动服务", "serviceName", request.ServiceName)
-		if err := retryDeploymentStep("启动服务", deploymentStepTimeout, 2*time.Second, func() error {
+		start := time.Now()
+		err := retryDeploymentStep("启动服务", deploymentStepTimeout, 2*time.Second, func() error {
 			return manager.Start(request.ServiceName)
-		}); err != nil {
+		})
+		record("start", start)
+		if err != nil {
 			slog.Error("启动服务最终失败", "error", err)
 			sse.SendMessage("启动服务最终失败: " + err.Error())
 			return error_response.NewErrorResponse(c, err.Error())

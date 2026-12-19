@@ -141,3 +141,39 @@ func TestCacheRejectsFileChangedDuringHashing(t *testing.T) {
 		t.Fatalf("hash failure poisoned the cache: %v", err)
 	}
 }
+
+func TestUnrelatedHashesDoNotBlockEachOther(t *testing.T) {
+	root := t.TempDir()
+	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")
+	for _, p := range []string{a, b} {
+		if err := os.WriteFile(p, []byte("data"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache := NewCache(2)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 2)
+	cache.compute = func(path string) (string, error) {
+		if path == a {
+			close(started)
+			<-release
+		}
+		return hashFile(path)
+	}
+	go func() { _, err := cache.Hash(a); done <- err }()
+	<-started
+	go func() { _, err := cache.Hash(b); done <- err }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("unrelated file blocked by hashing")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+}
